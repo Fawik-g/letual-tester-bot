@@ -178,6 +178,31 @@ async def run_checks() -> None:
     remaining = await complaints.payout_queue(store_id)
     check("в очереди осталась одна (закрытая старшим)", [q["id"] for q in remaining] == [cid3])
 
+    # --- дневной лимит бонусов: 50 б. покупателю в день
+    LIM_CUSTOMER = 998
+    cid4 = await complaints.create(tester_id, LIM_CUSTOMER, "empty", "", None)
+    await complaints.resolve(cid4, STAFF_TG, "")
+    c4 = await complaints.get_with_context(cid4)
+    check("лимит не достигнут: подтверждение доступно",
+          "confirm" in perms_of("curator", CURATOR_TG, None, c4))
+    await complaints.confirm_payout(cid4, CURATOR_TG)
+
+    cid5 = await complaints.create(tester_id, LIM_CUSTOMER, "dirty", "", None)
+    await complaints.resolve(cid5, STAFF_TG, "")
+    c5 = await complaints.get_with_context(cid5)
+    check("второе подтверждение тому же покупателю блокируется (лимит дня)",
+          perms_of("curator", CURATOR_TG, None, c5) == set()
+          and complaints.payout_limit_reached(c5))
+    check("старшему тоже блокируется по лимиту",
+          perms_of("senior", SENIOR_TG, store_id, c5) == set())
+    check("карточка поясняет лимит", "Дневной лимит" in complaints.card(c5))
+
+    cid6 = await complaints.create(tester_id, 999, "broken", "", None)
+    await complaints.resolve(cid6, STAFF_TG, "")
+    c6 = await complaints.get_with_context(cid6)
+    check("другому покупателю подтверждение доступно",
+          "confirm" in perms_of("curator", CURATOR_TG, None, c6))
+
     # --- маршрутизация уведомлений
     staff = await notifier.store_staff_ids(store_id)
     check("персонал магазина: консультант + старший", staff == {STAFF_TG, SENIOR_TG})

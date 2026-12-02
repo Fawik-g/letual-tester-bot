@@ -2,7 +2,7 @@
 from datetime import datetime
 
 import db
-from constants import COMPLAINT_STATUS, ISSUE_LABELS, PAYOUT_LABELS
+from constants import BONUS_AMOUNT, COMPLAINT_STATUS, ISSUE_LABELS, PAYOUT_LABELS
 from services.users import ROLE_ANALYST, ROLE_CURATOR, ROLE_SENIOR
 
 
@@ -43,10 +43,19 @@ _CONTEXT_SQL = """SELECT c.*,
                   (SELECT role      FROM users WHERE tg_id = c.resolved_by) AS resolved_by_role,
                   (SELECT full_name FROM users WHERE tg_id = c.rejected_by) AS rejected_by_name,
                   (SELECT full_name FROM users WHERE tg_id = c.payout_confirmed_by) AS payout_confirmed_by_name,
-                  (SELECT full_name FROM users WHERE tg_id = c.payout_paid_by) AS payout_paid_by_name
+                  (SELECT full_name FROM users WHERE tg_id = c.payout_paid_by) AS payout_paid_by_name,
+                  (SELECT COUNT(*) FROM complaints cc
+                   WHERE cc.customer_tg_id = c.customer_tg_id
+                     AND cc.payout_status IN ('confirmed', 'paid')
+                     AND date(cc.payout_confirmed_at) = date('now', 'localtime')) AS customer_bonus_today
            FROM complaints c
            JOIN testers t ON t.id = c.tester_id
            JOIN stores s  ON s.id = c.store_id"""
+
+
+def payout_limit_reached(c: dict) -> bool:
+    """Покупатель уже получил дневной лимит бонусов (одно подтверждение в день)."""
+    return bool(c.get("customer_bonus_today"))
 
 
 async def get_with_context(complaint_id: int) -> dict | None:
@@ -151,7 +160,8 @@ def action_perms(user: dict, c: dict) -> set[str]:
     - analyst: только просмотр, никаких действий
     Особые правила подтверждения выплаты:
     - кто закрыл жалобу — сам себе не подтверждает;
-    - если жалобу закрыл senior — подтверждает только curator.
+    - если жалобу закрыл senior — подтверждает только curator;
+    - дневной лимит: не больше одного подтверждения (50 б.) покупателю в день.
     """
     perms: set[str] = set()
     if not user or user["role"] in (ROLE_ANALYST,):
@@ -171,10 +181,13 @@ def action_perms(user: dict, c: dict) -> set[str]:
             perms.add("reject")
     elif c["status"] == "resolved":
         if c["payout_status"] == "":
+            # Дневной лимит: не больше 50 бонусов покупателю в день
+            limit_ok = not payout_limit_reached(c)
             if role == ROLE_CURATOR:
-                allowed = c["resolved_by"] != user["tg_id"]
+                allowed = limit_ok and c["resolved_by"] != user["tg_id"]
             elif role == ROLE_SENIOR:
-                allowed = (c["resolved_by"] != user["tg_id"]
+                allowed = (limit_ok
+                           and c["resolved_by"] != user["tg_id"]
                            and c["resolved_by_role"] != ROLE_SENIOR)
             else:
                 allowed = False
@@ -211,6 +224,9 @@ def card(c: dict, with_store: bool = True) -> str:
                 parts.append(f"   👍 подтвердил: {c['payout_confirmed_by_name']}")
             if c["payout_status"] == "paid" and c.get("payout_paid_by_name"):
                 parts.append(f"   💰 выплатил: {c['payout_paid_by_name']} ({fmt_dt(c['payout_paid_at'])})")
+        elif payout_limit_reached(c):
+            parts.append(f"⚠️ Дневной лимит: покупатель уже получил {BONUS_AMOUNT} б. сегодня — "
+                         f"выплата по этой жалобе не подтверждается")
     if c["status"] == "rejected":
         who = c.get("rejected_by_name") or "старший"
         parts.append(f"🚫 Отклонена ({who}, {fmt_dt(c['rejected_at'])})")

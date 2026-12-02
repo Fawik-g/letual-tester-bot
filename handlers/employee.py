@@ -12,7 +12,8 @@ import services.checkups as checkups
 import services.complaints as complaints
 import services.reports as reports
 import services.users as users
-from constants import CHECK_LABELS, COMPLAINT_VIEW_ROLES, CHECKUP_ROLES, ISSUE_LABELS
+from constants import (BONUS_AMOUNT, CHECK_LABELS, COMPLAINT_VIEW_ROLES,
+                       CHECKUP_ROLES, ISSUE_LABELS)
 from services.users import ROLE_ANALYST, ROLE_CURATOR, ROLE_SENIOR
 
 router = Router()
@@ -441,6 +442,10 @@ async def cmp_confirm_payout(cb: CallbackQuery):
     user = await user_or_none(cb)
     c = await complaints.get_with_context(int(cb.data.rsplit(":", 1)[1]))
     if err := _perm_guard(user, c, "confirm"):
+        if c and complaints.payout_limit_reached(c):
+            return await cb.answer(
+                f"Лимит: покупатель уже получил {BONUS_AMOUNT} б. сегодня. "
+                f"Выплата по этой жалобе не подтверждается.", show_alert=True)
         return await cb.answer(err, show_alert=True)
     await complaints.confirm_payout(c["id"], cb.from_user.id)
     c = await complaints.get_with_context(c["id"])
