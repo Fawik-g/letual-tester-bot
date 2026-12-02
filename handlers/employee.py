@@ -15,6 +15,7 @@ import services.users as users
 from constants import (BONUS_AMOUNT, CHECK_LABELS, COMPLAINT_VIEW_ROLES,
                        CHECKUP_ROLES, ISSUE_LABELS)
 from services.users import ROLE_ANALYST, ROLE_CURATOR, ROLE_SENIOR
+from utils import smart_edit
 
 router = Router()
 
@@ -65,22 +66,6 @@ async def markup_for(user: dict, c: dict):
     return kb.complaint_actions(c["id"], perms)
 
 
-async def send_complaint_card(message_from: Bot | Message | CallbackQuery, chat_id, user: dict, c: dict):
-    markup = await markup_for(user, c)
-    text = complaints.card(c)
-    if isinstance(message_from, Bot):
-        if c["photo_file_id"]:
-            await message_from.send_photo(chat_id, c["photo_file_id"], caption=text, reply_markup=markup)
-        else:
-            await message_from.send_message(chat_id, text, reply_markup=markup)
-    else:
-        m = message_from.message
-        if c["photo_file_id"]:
-            await m.answer_photo(c["photo_file_id"], caption=text, reply_markup=markup)
-        else:
-            await m.answer(text, reply_markup=markup)
-
-
 # ---------------------------------------------------------------- меню
 
 @router.callback_query(F.data == "menu:checkup")
@@ -101,13 +86,13 @@ async def menu_complaints(cb: CallbackQuery, state: FSMContext):
     if user["role"] == ROLE_CURATOR:
         stores = await db.fetchall("SELECT * FROM stores ORDER BY name")
         if not stores:
-            await cb.message.answer("Магазинов пока нет.")
+            await smart_edit(cb.message, "Магазинов пока нет.")
             return await cb.answer()
         b = InlineKeyboardBuilder()
         for s in stores:
             b.button(text=s["name"], callback_data=f"cmp:list:{s['id']}")
         b.adjust(1)
-        await cb.message.answer("Выберите магазин:", reply_markup=b.as_markup())
+        await smart_edit(cb.message, "Выберите магазин:", b.as_markup())
     else:
         await list_complaints(cb.message, user, user["store_id"])
     await cb.answer()
@@ -127,25 +112,25 @@ async def cmp_list(cb: CallbackQuery):
 async def list_complaints(message: Message, user: dict, store_id: int) -> None:
     items = await complaints.open_for_store(store_id)
     if not items:
-        await message.answer("Открытых жалоб нет 🎉")
+        await smart_edit(message, "Открытых жалоб нет 🎉")
         return
     lines = [f"📥 Открытых жалоб: {len(items)}", ""]
     lines += [f"{i}. {_short_line(c)}" for i, c in enumerate(items, 1)]
     lines += ["", "Нажмите на жалобу ниже, чтобы открыть карточку и действовать."]
-    await message.answer("\n".join(lines),
-                         reply_markup=kb.complaint_list_buttons(items))
+    await smart_edit(message, "\n".join(lines), kb.complaint_list_buttons(items))
 
 
 @router.callback_query(F.data.startswith("cmp:view:"))
 async def cmp_view(cb: CallbackQuery):
-    """Полная карточка жалобы с кнопками по правам пользователя."""
+    """Полная карточка жалобы с кнопками по правам пользователя (на месте списка)."""
     user = await user_or_none(cb)
     c = await complaints.get_with_context(int(cb.data.rsplit(":", 1)[1]))
     if not c or not in_roles(user, COMPLAINT_VIEW_ROLES):
         return await cb.answer("Нет доступа", show_alert=True)
     if user["role"] not in (ROLE_CURATOR, ROLE_ANALYST) and user["store_id"] != c["store_id"]:
         return await cb.answer("Это не ваш магазин", show_alert=True)
-    await send_complaint_card(cb, None, user, c)
+    markup = await markup_for(user, c)
+    await smart_edit(cb.message, complaints.card(c), markup, photo=c["photo_file_id"])
     await cb.answer()
 
 
@@ -154,7 +139,7 @@ async def menu_report(cb: CallbackQuery):
     user = await user_or_none(cb)
     if not in_roles(user, (ROLE_CURATOR,)):
         return await cb.answer("Отчёт доступен куратору", show_alert=True)
-    await cb.message.answer(await reports.weekly_report())
+    await smart_edit(cb.message, await reports.weekly_report())
     await cb.answer()
 
 
@@ -169,7 +154,7 @@ async def menu_payouts(cb: CallbackQuery):
     pending = await complaints.payout_queue(store_id)
     confirmed = await complaints.confirmed_queue(store_id)
     if not pending and not confirmed:
-        await cb.message.answer("Очередей выплат нет 🎉")
+        await smart_edit(cb.message, "Очередей выплат нет 🎉")
         return await cb.answer()
 
     all_items: list[dict] = []
@@ -185,8 +170,8 @@ async def menu_payouts(cb: CallbackQuery):
         lines += [f"{i}. {_short_line(c, with_store)}" for i, c in enumerate(confirmed, 1)]
         all_items += confirmed
     lines += ["", "Нажмите на жалобу ниже, чтобы открыть карточку и подтвердить выплату."]
-    await cb.message.answer("\n".join(lines),
-                            reply_markup=kb.complaint_list_buttons(all_items, with_store))
+    await smart_edit(cb.message, "\n".join(lines),
+                     kb.complaint_list_buttons(all_items, with_store))
     await cb.answer()
 
 
@@ -195,7 +180,7 @@ async def menu_payouts(cb: CallbackQuery):
 async def begin_checkup(cb: CallbackQuery, state: FSMContext, store_id: int) -> None:
     testers = await checkups.active_testers(store_id)
     if not testers:
-        await cb.message.answer("В этом магазине пока нет активных тестеров в базе.")
+        await smart_edit(cb.message, "В этом магазине пока нет активных тестеров в базе.")
         await cb.answer()
         return
     open_cmps = await complaints.open_for_store(store_id)
@@ -206,29 +191,42 @@ async def begin_checkup(cb: CallbackQuery, state: FSMContext, store_id: int) -> 
         "store_id": store_id,
         "testers": [t["id"] for t in testers],
         "idx": 0,
-        "card_msg_id": None,
+        "card_msg_id": cb.message.message_id,
     })
-    role_note = ("\n⭐️ Это личная проверка старшего — учитывается в недельном отчёте."
-                 if users.role(await users.get(cb.from_user.id)) == ROLE_SENIOR else "")
     prefix = ""
     if open_cmps:
-        prefix = (f"⚠️ По магазину {len(open_cmps)} открытых жалоб — "
-                  f"посмотрите их в разделе «Жалобы».\n\n")
-    await cb.message.answer(prefix + "🚶 Обход начат. Отмечайте состояние каждого тестера." + role_note)
-    await send_card(cb.bot, cb.from_user.id, state)
+        prefix = (f"⚠️ По магазину {len(open_cmps)} открытых жалоб — посмотрите их в разделе «Жалобы».\n\n")
+    if users.role(await users.get(cb.from_user.id)) == ROLE_SENIOR:
+        prefix += "⭐️ Личная проверка старшего — учитывается в недельном отчёте.\n\n"
+    # Первая карточка редактирует сообщение, на котором нажали «Начать обход»
+    await send_card(cb.bot, cb.from_user.id, state, edit_message=cb.message, prefix=prefix)
     await cb.answer()
 
 
-async def send_card(bot: Bot, chat_id: int, state: FSMContext) -> None:
+async def send_card(bot: Bot, chat_id: int, state: FSMContext,
+                    edit_message=None, prefix: str = "") -> None:
     data = await state.get_data()
     idx, tester_ids = data["idx"], data["testers"]
     if idx >= len(tester_ids):
-        return await finish_checkup(bot, chat_id, state)
+        return await finish_checkup(bot, chat_id, state, edit_message)
     t = await db.fetchone("SELECT * FROM testers WHERE id = ?", (tester_ids[idx],))
-    text = (f"🧪 [{idx + 1}/{len(tester_ids)}] {t['brand']} — {t['product'] or '—'}\n"
+    text = (f"{prefix}🧪 [{idx + 1}/{len(tester_ids)}] {t['brand']} — {t['product'] or '—'}\n"
             f"📍 {t['location'] or '—'}")
-    msg = await bot.send_message(chat_id, text, reply_markup=kb.checkup_buttons())
-    await state.update_data(card_msg_id=msg.message_id)
+    markup = kb.checkup_buttons()
+
+    if edit_message is not None:
+        msg = await smart_edit(edit_message, text, markup)
+    elif data.get("card_msg_id"):
+        try:  # редактируем существующую карточку обхода
+            await bot.edit_message_text(text, chat_id=chat_id,
+                                        message_id=data["card_msg_id"], reply_markup=markup)
+            msg = None
+        except Exception:
+            msg = await bot.send_message(chat_id, text, reply_markup=markup)
+    else:
+        msg = await bot.send_message(chat_id, text, reply_markup=markup)
+    if msg is not None and getattr(msg, "message_id", None):
+        await state.update_data(card_msg_id=msg.message_id)
 
 
 async def record_and_next(cb: CallbackQuery, state: FSMContext, status: str) -> None:
@@ -236,30 +234,27 @@ async def record_and_next(cb: CallbackQuery, state: FSMContext, status: str) -> 
     if cb.message and cb.message.message_id != data.get("card_msg_id"):
         return await cb.answer("Это старая карточка — текущий тестер другой.", show_alert=True)
     await checkups.add_item(data["checkup_id"], data["testers"][data["idx"]], status)
-    if cb.message:
-        try:
-            await cb.message.edit_text(
-                cb.message.text + f"\n→ {CHECK_LABELS.get(status, status)}",
-                reply_markup=None,
-            )
-        except Exception:
-            pass
-    await cb.answer("Записано ✅")
+    await cb.answer(f"Записано: {CHECK_LABELS.get(status, status)}")
     data["idx"] += 1
     await state.update_data(idx=data["idx"])
     if data["idx"] >= len(data["testers"]):
-        await finish_checkup(cb.bot, cb.from_user.id, state)
+        await finish_checkup(cb.bot, cb.from_user.id, state, edit_message=cb.message)
     else:
-        await send_card(cb.bot, cb.from_user.id, state)
+        # та же карточка превращается в следующий тестер
+        await send_card(cb.bot, cb.from_user.id, state, edit_message=cb.message)
 
 
-async def finish_checkup(bot: Bot, chat_id: int, state: FSMContext) -> None:
+async def finish_checkup(bot: Bot, chat_id: int, state: FSMContext,
+                         edit_message=None) -> None:
     data = await state.get_data()
     await checkups.finish(data["checkup_id"])
     summary = await checkups.summary(data["checkup_id"])
     store_id = data["store_id"]
     await state.clear()
-    await bot.send_message(chat_id, summary)
+    if edit_message is not None:
+        await smart_edit(edit_message, summary)
+    else:
+        await bot.send_message(chat_id, summary)
     await notifier.notify_checkup_summary(bot, store_id, summary, exclude_tg=chat_id)
 
 
@@ -293,7 +288,7 @@ async def chk_back(cb: CallbackQuery):
 @router.callback_query(CheckupWalk.walking, F.data == "chk:stop")
 async def chk_stop(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
-    await finish_checkup(cb.bot, cb.from_user.id, state)
+    await finish_checkup(cb.bot, cb.from_user.id, state, edit_message=cb.message)
 
 
 @router.callback_query(F.data.startswith("chk:"))
@@ -346,11 +341,12 @@ async def cmp_done(cb: CallbackQuery, state: FSMContext):
         return await cb.answer("Уже решена")
     await state.set_state(ResolveNote.note)
     await state.update_data(complaint_id=c["id"])
-    await cb.message.answer(
+    await smart_edit(
+        cb.message,
         "🛠 Что сделано по жалобе? Ответьте текстом\n"
         "(например: «заменил тестер», «почистил флакон, долил»)\n\n"
         "Или нажмите «Без описания».",
-        reply_markup=kb.skip_button("Без описания ➡️", "cmp:note_skip"),
+        kb.skip_button("Без описания ➡️", "cmp:note_skip"),
     )
     await cb.answer()
 
@@ -397,11 +393,12 @@ async def cmp_reject(cb: CallbackQuery, state: FSMContext):
         return await cb.answer(err, show_alert=True)
     await state.set_state(RejectNote.note)
     await state.update_data(complaint_id=c["id"])
-    await cb.message.answer(
+    await smart_edit(
+        cb.message,
         f"🚫 Отклонить жалобу №{c['id']} как ложную?\n\n"
         "Укажите причину текстом (например: «тестер на месте, жалобу не удалось подтвердить»)\n\n"
         "Или нажмите «Без причины».",
-        reply_markup=kb.skip_button("Без причины ➡️", "cmp:reject_skip"),
+        kb.skip_button("Без причины ➡️", "cmp:reject_skip"),
     )
     await cb.answer()
 
@@ -468,12 +465,5 @@ async def cmp_mark_paid(cb: CallbackQuery):
 
 
 async def refresh_card(cb: CallbackQuery, user: dict, c: dict) -> None:
-    text = complaints.card(c)
     markup = await markup_for(user, c)
-    try:
-        if cb.message.photo:
-            await cb.message.edit_caption(caption=text, reply_markup=markup)
-        else:
-            await cb.message.edit_text(text, reply_markup=markup)
-    except Exception:
-        await cb.message.answer(text, reply_markup=markup)
+    await smart_edit(cb.message, complaints.card(c), markup, photo=c["photo_file_id"])

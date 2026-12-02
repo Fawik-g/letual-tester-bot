@@ -17,6 +17,7 @@ from config import admin_ids
 from constants import COMPLAINT_STATUS
 from services.users import (ROLE_ADMIN, ROLE_ANALYST, ROLE_CONSULTANT,
                             ROLE_CURATOR, ROLE_CUSTOMER, ROLE_SENIOR)
+from utils import smart_edit
 
 router = Router()
 
@@ -105,8 +106,8 @@ async def adm_stores(cb: CallbackQuery):
         b.button(text=f"🏬 {s['name']} ({s['testers']} тестеров)", callback_data=f"stv:{s['id']}")
     b.button(text="➕ Добавить магазин", callback_data="adm:store_add")
     b.adjust(1)
-    await cb.message.answer("🏬 Магазины:" if stores else "Магазинов пока нет.",
-                            reply_markup=b.as_markup())
+    await smart_edit(cb.message, "🏬 Магазины:" if stores else "Магазинов пока нет.",
+                     b.as_markup())
     await cb.answer()
 
 
@@ -172,7 +173,7 @@ async def show_store(message: Message, store_id: int) -> None:
     b.button(text="🖨 QR-коды магазина", callback_data=f"qr:s:{store_id}")
     b.button(text="⬅️ К магазинам", callback_data="adm:stores")
     b.adjust(1)
-    await message.answer("\n".join(text), reply_markup=b.as_markup())
+    await smart_edit(message, "\n".join(text), b.as_markup())
 
 
 # ---------------------------------------------------------------- тестеры
@@ -196,9 +197,10 @@ async def render_testers(message: Message, store_id: int) -> None:
         b.button(text=label[:60], callback_data=f"tst:tgl:{t['id']}")
     b.button(text="⬅️ К магазину", callback_data=f"stv:{store_id}")
     b.adjust(1)
-    await message.answer(
+    await smart_edit(
+        message,
         "🧪 Тестеры (нажмите, чтобы включить/выключить):",
-        reply_markup=b.as_markup(),
+        b.as_markup(),
     )
 
 
@@ -350,7 +352,7 @@ async def render_personnel(message: Message, store_id: int) -> None:
     b.button(text="⭐️ ➕ Старший", callback_data=f"emp:adds:{store_id}")
     b.button(text="⬅️ К магазину", callback_data=f"stv:{store_id}")
     b.adjust(1)
-    await message.answer("\n".join(lines), reply_markup=b.as_markup())
+    await smart_edit(message, "\n".join(lines), b.as_markup())
 
 
 @router.callback_query(F.data.startswith("emp:rm:"))
@@ -432,7 +434,7 @@ async def adm_globals(cb: CallbackQuery):
     b.button(text="📈 ➕ Аналитик", callback_data="glob:add:analyst")
     b.button(text="⬅️ К панели", callback_data="menu:admin")
     b.adjust(1)
-    await cb.message.answer("\n".join(lines), reply_markup=b.as_markup())
+    await smart_edit(cb.message, "\n".join(lines), b.as_markup())
     await cb.answer()
 
 
@@ -501,7 +503,7 @@ async def render_admins(message: Message) -> None:
 
     b.button(text="➕ Добавить админа", callback_data="adm:addadmin")
     b.adjust(1)
-    await message.answer("\n".join(lines), reply_markup=b.as_markup())
+    await smart_edit(message, "\n".join(lines), b.as_markup())
 
 
 @router.callback_query(F.data.startswith("adm:rmadmin:"))
@@ -615,10 +617,11 @@ async def inv_show(cb: CallbackQuery):
     b.button(text="⬅️ К магазину", callback_data=f"stv:{store_id}")
     b.adjust(1)
     codes = "\n".join(f"• {i['code']}" for i in invites) or "Активных кодов нет."
-    await cb.message.answer(
+    await smart_edit(
+        cb.message,
         f"🎫 Инвайт-коды магазина (вход для консультантов).\n\n{codes}\n\n"
         "Человек вводит код в боте по команде /staff и становится консультантом магазина.",
-        reply_markup=b.as_markup(),
+        b.as_markup(),
     )
     await cb.answer()
 
@@ -685,7 +688,7 @@ async def qr_store(cb: CallbackQuery):
 async def adm_stats(cb: CallbackQuery):
     if not await _require_stats_viewer(cb):
         return
-    await cb.message.answer(await reports.weekly_report() + "\n\n" + await build_stats())
+    await smart_edit(cb.message, await reports.weekly_report() + "\n\n" + await build_stats())
     await cb.answer()
 
 

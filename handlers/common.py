@@ -14,6 +14,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
+from utils import smart_edit
+
 router = Router()
 
 
@@ -123,8 +125,8 @@ async def cmd_points(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "cust:points")
 async def cust_points(cb: CallbackQuery):
-    await cb.message.answer(await complaints.customer_stats(cb.from_user.id),
-                            reply_markup=kb.customer_menu())
+    await smart_edit(cb.message, await complaints.customer_stats(cb.from_user.id),
+                     kb.customer_menu())
     await cb.answer()
 
 
@@ -227,7 +229,7 @@ async def show_confirm(message: Message, state: FSMContext) -> None:
         lines.append("📷 Фото приложено")
     if data.get("comment"):
         lines.append(f"💬 {data['comment']}")
-    await message.answer("\n".join(lines), reply_markup=kb.confirm_buttons())
+    await smart_edit(message, "\n".join(lines), kb.confirm_buttons())
 
 
 async def db_get_tester(tester_id: int) -> dict:
