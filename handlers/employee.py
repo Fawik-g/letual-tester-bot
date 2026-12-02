@@ -12,10 +12,23 @@ import services.checkups as checkups
 import services.complaints as complaints
 import services.reports as reports
 import services.users as users
-from constants import CHECK_LABELS, COMPLAINT_VIEW_ROLES, CHECKUP_ROLES
-from services.users import ROLE_CURATOR, ROLE_SENIOR
+from constants import CHECK_LABELS, COMPLAINT_VIEW_ROLES, CHECKUP_ROLES, ISSUE_LABELS
+from services.users import ROLE_ANALYST, ROLE_CURATOR, ROLE_SENIOR
 
 router = Router()
+
+_LIST_EMOJI = {"new": "🆕", "in_progress": "⏳", "resolved": "✅", "rejected": "🚫"}
+
+
+def _short_line(c: dict, with_store: bool = False) -> str:
+    """Компактная строка списка: №12 · Dior J'adore · 🕳 Пустой · 🆕 14:30."""
+    when = (c.get("resolved_at") or c.get("created_at") or "")[11:16]
+    parts = [f"№{c['id']}", f"{c['brand']} {c['product'] or ''}".strip(),
+             ISSUE_LABELS.get(c["issue_type"], c["issue_type"]),
+             f"{_LIST_EMOJI.get(c['status'], '')} {when}".strip()]
+    if with_store and c.get("store_name"):
+        parts.append(c["store_name"])
+    return " · ".join(parts)
 
 
 class CheckupWalk(StatesGroup):
@@ -115,9 +128,24 @@ async def list_complaints(message: Message, user: dict, store_id: int) -> None:
     if not items:
         await message.answer("Открытых жалоб нет 🎉")
         return
-    await message.answer(f"📥 Открытых жалоб: {len(items)}")
-    for c in items:
-        await send_complaint_card(message, None, user, c)
+    lines = [f"📥 Открытых жалоб: {len(items)}", ""]
+    lines += [f"{i}. {_short_line(c)}" for i, c in enumerate(items, 1)]
+    lines += ["", "Нажмите на жалобу ниже, чтобы открыть карточку и действовать."]
+    await message.answer("\n".join(lines),
+                         reply_markup=kb.complaint_list_buttons(items))
+
+
+@router.callback_query(F.data.startswith("cmp:view:"))
+async def cmp_view(cb: CallbackQuery):
+    """Полная карточка жалобы с кнопками по правам пользователя."""
+    user = await user_or_none(cb)
+    c = await complaints.get_with_context(int(cb.data.rsplit(":", 1)[1]))
+    if not c or not in_roles(user, COMPLAINT_VIEW_ROLES):
+        return await cb.answer("Нет доступа", show_alert=True)
+    if user["role"] not in (ROLE_CURATOR, ROLE_ANALYST) and user["store_id"] != c["store_id"]:
+        return await cb.answer("Это не ваш магазин", show_alert=True)
+    await send_complaint_card(cb, None, user, c)
+    await cb.answer()
 
 
 @router.callback_query(F.data == "menu:report")
@@ -135,6 +163,7 @@ async def menu_payouts(cb: CallbackQuery):
     if not in_roles(user, (ROLE_SENIOR, ROLE_CURATOR)):
         return await cb.answer("Выплаты доступны старшим и куратору", show_alert=True)
     store_id = None if user["role"] == ROLE_CURATOR else user["store_id"]
+    with_store = user["role"] == ROLE_CURATOR
 
     pending = await complaints.payout_queue(store_id)
     confirmed = await complaints.confirmed_queue(store_id)
@@ -142,14 +171,21 @@ async def menu_payouts(cb: CallbackQuery):
         await cb.message.answer("Очередей выплат нет 🎉")
         return await cb.answer()
 
+    all_items: list[dict] = []
+    lines: list[str] = []
     if pending:
-        await cb.message.answer(f"💸 Ожидают подтверждения: {len(pending)}")
-        for c in pending:
-            await send_complaint_card(cb, None, user, c)
+        lines += [f"💸 Ожидают подтверждения: {len(pending)}"]
+        lines += [f"{i}. {_short_line(c, with_store)}" for i, c in enumerate(pending, 1)]
+        all_items += pending
     if confirmed:
-        await cb.message.answer(f"💵 К выплате (уже подтверждены): {len(confirmed)}")
-        for c in confirmed:
-            await send_complaint_card(cb, None, user, c)
+        if lines:
+            lines.append("")
+        lines += [f"💵 К выплате (уже подтверждены): {len(confirmed)}"]
+        lines += [f"{i}. {_short_line(c, with_store)}" for i, c in enumerate(confirmed, 1)]
+        all_items += confirmed
+    lines += ["", "Нажмите на жалобу ниже, чтобы открыть карточку и подтвердить выплату."]
+    await cb.message.answer("\n".join(lines),
+                            reply_markup=kb.complaint_list_buttons(all_items, with_store))
     await cb.answer()
 
 
