@@ -12,7 +12,7 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from utils import smart_edit
 
@@ -37,46 +37,58 @@ async def _upsert_from(message: Message) -> None:
     await users.upsert(u.id, u.full_name, u.username)
 
 
-async def send_welcome(message: Message, state: FSMContext | None = None) -> None:
-    if state:
-        await state.clear()
-    user = await users.get(message.from_user.id)
+def home_screen(user: dict | None) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Текст и клавиатура главного экрана по роли."""
     role = users.role(user)
-
     if role == ROLE_ADMIN:
-        text = (f"Здравствуйте, {user['full_name']}! Вы вошли как администратор.\n\n"
-                "🛠 QR-коды, персонал, инвайт-коды, настройки — в админ-панели.")
-        await message.answer(text, reply_markup=kb.admin_menu())
-    elif role == ROLE_CURATOR:
-        text = (f"Здравствуйте, {user['full_name']}! Вы куратор сети магазинов.\n\n"
+        return (f"Здравствуйте, {user['full_name']}! Вы вошли как администратор.\n\n"
+                "🛠 QR-коды, персонал, инвайт-коды, настройки — в админ-панели.",
+                kb.admin_menu())
+    if role == ROLE_CURATOR:
+        return (f"Здравствуйте, {user['full_name']}! Вы куратор сети магазинов.\n\n"
                 "📊 Недельный отчёт — статистика и бюджет бонусов.\n"
                 "💸 Выплаты — подтверждение бонусов покупателям.\n"
-                "📥 Жалобы — все жалобы по сети.")
-        await message.answer(text, reply_markup=kb.curator_menu())
-    elif role == ROLE_SENIOR:
-        text = (f"Здравствуйте, {user['full_name']}! Вы старший по магазину.\n\n"
+                "📥 Жалобы — все жалобы по сети.",
+                kb.curator_menu())
+    if role == ROLE_SENIOR:
+        return (f"Здравствуйте, {user['full_name']}! Вы старший по магазину.\n\n"
                 "🚶 Проверка тестеров — личные проверки (норма: 2 тестера в неделю).\n"
                 "📥 Жалобы — все жалобы магазина, отклонение ложных.\n"
-                "💸 Выплаты — подтверждение бонусов покупателям.")
-        await message.answer(text, reply_markup=kb.senior_menu())
-    elif role == ROLE_CONSULTANT:
-        text = (f"Вы консультант. Доступные действия:\n\n"
+                "💸 Выплаты — подтверждение бонусов покупателям.",
+                kb.senior_menu())
+    if role == ROLE_CONSULTANT:
+        return ("Вы консультант. Доступные действия:\n\n"
                 "🚶 Обход — пройдите по тестерам магазина и отметьте их состояние.\n"
-                "📥 Жалобы — задачи по жалобам покупателей вашего магазина.")
-        await message.answer(text, reply_markup=kb.consultant_menu())
-    elif role == ROLE_ANALYST:
-        text = ("📈 Режим аналитика: просмотр статистики и жалоб без изменений.")
-        await message.answer(text, reply_markup=kb.analyst_menu())
-    else:
-        await message.answer(
-            "👋 Привет! Это бот контроля качества тестеров.\n\n"
+                "📥 Жалобы — задачи по жалобам покупателей вашего магазина.",
+                kb.consultant_menu())
+    if role == ROLE_ANALYST:
+        return ("📈 Режим аналитика: просмотр статистики и жалоб без изменений.",
+                kb.analyst_menu())
+    return ("👋 Привет! Это бот контроля качества тестеров.\n\n"
             "Заметили пустой, грязный или неработающий тестер?\n"
             "Наведите камеру телефона на QR-код рядом с тестером — "
             "и сотрудники магазина сразу узнают о проблеме.\n\n"
             "За подтверждённую жалобу начисляем бонусы — смотрите «🎁 Мои бонусы».\n"
             "Если вы консультант магазина — отправьте команду /staff.",
-            reply_markup=kb.customer_menu(),
-        )
+            kb.customer_menu())
+
+
+async def send_welcome(message: Message, state: FSMContext | None = None) -> None:
+    if state:
+        await state.clear()
+    user = await users.get(message.from_user.id)
+    text, markup = home_screen(user)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data == "menu:home")
+async def menu_home(cb: CallbackQuery, state: FSMContext):
+    """«⬅️ В меню» с любого экрана: экран возвращается к главному."""
+    await state.clear()
+    user = await users.get(cb.from_user.id)
+    text, markup = home_screen(user)
+    await smart_edit(cb.message, text, markup)
+    await cb.answer()
 
 
 @router.message(CommandStart(deep_link=True))
@@ -125,8 +137,8 @@ async def cmd_points(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "cust:points")
 async def cust_points(cb: CallbackQuery):
-    await smart_edit(cb.message, await complaints.customer_stats(cb.from_user.id),
-                     kb.customer_menu())
+    markup = kb.add_back(kb.customer_menu(), "menu:home")
+    await smart_edit(cb.message, await complaints.customer_stats(cb.from_user.id), markup)
     await cb.answer()
 
 

@@ -75,6 +75,7 @@ def admin_panel() -> InlineKeyboardMarkup:
     b.button(text="🎖 Кураторы и аналитики", callback_data="adm:globals")
     b.button(text="👑 Админы", callback_data="adm:admins")
     b.button(text="📊 Статистика", callback_data="adm:stats")
+    b.button(text="⬅️ В меню", callback_data="menu:home")
     b.adjust(1)
     return b.as_markup()
 
@@ -139,7 +140,8 @@ def complaint_actions(complaint_id: int, perms: set[str]) -> InlineKeyboardMarku
     return b.as_markup()
 
 
-def complaint_list_buttons(items: list[dict], with_store: bool = False) -> InlineKeyboardMarkup | None:
+def complaint_list_buttons(items: list[dict], with_store: bool = False,
+                           home: bool = True) -> InlineKeyboardMarkup | None:
     """Кнопки-строки списка: тап открывает полную карточку жалобы."""
     b = _b()
     for c in items:
@@ -149,5 +151,35 @@ def complaint_list_buttons(items: list[dict], with_store: bool = False) -> Inlin
         if with_store and c.get("store_name"):
             label += f" · {c['store_name']}"
         b.button(text=label[:60], callback_data=f"cmp:view:{c['id']}")
+    if b.buttons and home:
+        b.button(text="⬅️ В меню", callback_data="menu:home")
     b.adjust(1)
     return b.as_markup() if b.buttons else None
+
+
+def home_markup(text: str = "⬅️ В меню") -> InlineKeyboardMarkup:
+    return skip_button(text, "menu:home")
+
+
+def add_back(markup: InlineKeyboardMarkup | None, callback: str,
+             text: str = "⬅️ Назад") -> InlineKeyboardMarkup:
+    """Добавить кнопку «назад» в конец существующей клавиатуры."""
+    b = _b()
+    if markup:
+        for row in markup.inline_keyboard:
+            for btn in row:
+                b.button(text=btn.text, callback_data=btn.callback_data)
+    b.button(text=text, callback_data=callback)
+    b.adjust(1)
+    return b.as_markup()
+
+
+def prompt_buttons(skip_callback: str | None, cancel_callback: str,
+                   skip_text: str = "Пропустить ➡️") -> InlineKeyboardMarkup:
+    """Кнопки для вопросов бота: «пропустить» (опционально) + «отмена»."""
+    b = _b()
+    if skip_callback:
+        b.button(text=skip_text, callback_data=skip_callback)
+    b.button(text="❌ Отмена", callback_data=cancel_callback)
+    b.adjust(1)
+    return b.as_markup()

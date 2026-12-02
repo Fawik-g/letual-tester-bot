@@ -91,6 +91,7 @@ async def menu_complaints(cb: CallbackQuery, state: FSMContext):
         b = InlineKeyboardBuilder()
         for s in stores:
             b.button(text=s["name"], callback_data=f"cmp:list:{s['id']}")
+        b.button(text="⬅️ В меню", callback_data="menu:home")
         b.adjust(1)
         await smart_edit(cb.message, "Выберите магазин:", b.as_markup())
     else:
@@ -122,16 +123,59 @@ async def list_complaints(message: Message, user: dict, store_id: int) -> None:
 
 @router.callback_query(F.data.startswith("cmp:view:"))
 async def cmp_view(cb: CallbackQuery):
-    """Полная карточка жалобы с кнопками по правам пользователя (на месте списка)."""
+    """Полная карточка жалобы (на месте списка) с кнопкой «Назад»."""
+    parts = cb.data.split(":")           # cmp:view:{id}[:{src}]  src: c=жалобы, p=выплаты
+    complaint_id = int(parts[2])
+    src = parts[3] if len(parts) > 3 else "c"
     user = await user_or_none(cb)
-    c = await complaints.get_with_context(int(cb.data.rsplit(":", 1)[1]))
+    c = await complaints.get_with_context(complaint_id)
     if not c or not in_roles(user, COMPLAINT_VIEW_ROLES):
         return await cb.answer("Нет доступа", show_alert=True)
     if user["role"] not in (ROLE_CURATOR, ROLE_ANALYST) and user["store_id"] != c["store_id"]:
         return await cb.answer("Это не ваш магазин", show_alert=True)
-    markup = await markup_for(user, c)
+    markup = kb.add_back(await markup_for(user, c), f"cmp:back:{src}")
     await smart_edit(cb.message, complaints.card(c), markup, photo=c["photo_file_id"])
     await cb.answer()
+
+
+@router.callback_query(F.data.startswith("cmp:back:"))
+async def cmp_back(cb: CallbackQuery, state: FSMContext):
+    """«⬅️ Назад» из карточки — к списку жалоб или выплатам."""
+    await state.clear()
+    src = cb.data.rsplit(":", 1)[1]
+    user = await user_or_none(cb)
+    if not in_roles(user, COMPLAINT_VIEW_ROLES):
+        return await cb.answer("Нет доступа", show_alert=True)
+    if src == "p":
+        if not in_roles(user, (ROLE_SENIOR, ROLE_CURATOR)):
+            return await cb.answer("Выплаты доступны старшим и куратору", show_alert=True)
+        await render_payouts(cb.message, user)
+    else:
+        if user["role"] == ROLE_CURATOR:
+            stores = await db.fetchall("SELECT * FROM stores ORDER BY name")
+            b = InlineKeyboardBuilder()
+            for s in stores:
+                b.button(text=s["name"], callback_data=f"cmp:list:{s['id']}")
+            b.button(text="⬅️ В меню", callback_data="menu:home")
+            b.adjust(1)
+            await smart_edit(cb.message, "Выберите магазин:", b.as_markup())
+        else:
+            await list_complaints(cb.message, user, user["store_id"])
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("cmp:cancel:"))
+async def cmp_cancel(cb: CallbackQuery, state: FSMContext):
+    """«❌ Отмена» на вопросе бота — возврат к карточке жалобы."""
+    await state.clear()
+    complaint_id = int(cb.data.rsplit(":", 1)[1])
+    user = await user_or_none(cb)
+    c = await complaints.get_with_context(complaint_id)
+    if not c or not in_roles(user, COMPLAINT_VIEW_ROLES):
+        return await cb.answer("Нет доступа", show_alert=True)
+    markup = kb.add_back(await markup_for(user, c), "cmp:back:c")
+    await smart_edit(cb.message, complaints.card(c), markup, photo=c["photo_file_id"])
+    await cb.answer("Отменено")
 
 
 @router.callback_query(F.data == "menu:report")
@@ -139,23 +183,28 @@ async def menu_report(cb: CallbackQuery):
     user = await user_or_none(cb)
     if not in_roles(user, (ROLE_CURATOR,)):
         return await cb.answer("Отчёт доступен куратору", show_alert=True)
-    await smart_edit(cb.message, await reports.weekly_report())
+    await smart_edit(cb.message, await reports.weekly_report(), kb.home_markup())
     await cb.answer()
 
 
 @router.callback_query(F.data == "menu:payouts")
-async def menu_payouts(cb: CallbackQuery):
+async def menu_payouts(cb: CallbackQuery, state: FSMContext):
     user = await user_or_none(cb)
     if not in_roles(user, (ROLE_SENIOR, ROLE_CURATOR)):
         return await cb.answer("Выплаты доступны старшим и куратору", show_alert=True)
+    await state.clear()
+    await render_payouts(cb.message, user)
+    await cb.answer()
+
+
+async def render_payouts(message, user: dict) -> None:
     store_id = None if user["role"] == ROLE_CURATOR else user["store_id"]
     with_store = user["role"] == ROLE_CURATOR
 
     pending = await complaints.payout_queue(store_id)
     confirmed = await complaints.confirmed_queue(store_id)
     if not pending and not confirmed:
-        await smart_edit(cb.message, "Очередей выплат нет 🎉")
-        return await cb.answer()
+        return await smart_edit(message, "Очередей выплат нет 🎉", kb.home_markup())
 
     all_items: list[dict] = []
     lines: list[str] = []
@@ -170,9 +219,8 @@ async def menu_payouts(cb: CallbackQuery):
         lines += [f"{i}. {_short_line(c, with_store)}" for i, c in enumerate(confirmed, 1)]
         all_items += confirmed
     lines += ["", "Нажмите на жалобу ниже, чтобы открыть карточку и подтвердить выплату."]
-    await smart_edit(cb.message, "\n".join(lines),
-                     kb.complaint_list_buttons(all_items, with_store))
-    await cb.answer()
+    markup = kb.complaint_list_buttons(all_items, with_store)
+    await smart_edit(message, "\n".join(lines), kb.add_back(markup, "menu:home"))
 
 
 # ---------------------------------------------------------------- обход
@@ -346,7 +394,7 @@ async def cmp_done(cb: CallbackQuery, state: FSMContext):
         "🛠 Что сделано по жалобе? Ответьте текстом\n"
         "(например: «заменил тестер», «почистил флакон, долил»)\n\n"
         "Или нажмите «Без описания».",
-        kb.skip_button("Без описания ➡️", "cmp:note_skip"),
+        kb.prompt_buttons("cmp:note_skip", f"cmp:cancel:{c['id']}", "Без описания ➡️"),
     )
     await cb.answer()
 
@@ -398,7 +446,7 @@ async def cmp_reject(cb: CallbackQuery, state: FSMContext):
         f"🚫 Отклонить жалобу №{c['id']} как ложную?\n\n"
         "Укажите причину текстом (например: «тестер на месте, жалобу не удалось подтвердить»)\n\n"
         "Или нажмите «Без причины».",
-        kb.skip_button("Без причины ➡️", "cmp:reject_skip"),
+        kb.prompt_buttons("cmp:reject_skip", f"cmp:cancel:{c['id']}", "Без причины ➡️"),
     )
     await cb.answer()
 

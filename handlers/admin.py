@@ -2,7 +2,7 @@
 import secrets
 
 from aiogram import Bot, F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, Message, MessageOriginUser
@@ -97,6 +97,11 @@ async def menu_admin(cb: CallbackQuery, state: FSMContext):
 async def adm_stores(cb: CallbackQuery):
     if not await _require_admin(cb):
         return
+    await render_stores(cb.message)
+    await cb.answer()
+
+
+async def render_stores(message) -> None:
     stores = await db.fetchall(
         """SELECT s.*, (SELECT COUNT(*) FROM testers WHERE store_id = s.id AND is_active = 1) AS testers
            FROM stores s ORDER BY s.name"""
@@ -105,10 +110,10 @@ async def adm_stores(cb: CallbackQuery):
     for s in stores:
         b.button(text=f"🏬 {s['name']} ({s['testers']} тестеров)", callback_data=f"stv:{s['id']}")
     b.button(text="➕ Добавить магазин", callback_data="adm:store_add")
+    b.button(text="⬅️ В меню", callback_data="menu:home")
     b.adjust(1)
-    await smart_edit(cb.message, "🏬 Магазины:" if stores else "Магазинов пока нет.",
+    await smart_edit(message, "🏬 Магазины:" if stores else "Магазинов пока нет.",
                      b.as_markup())
-    await cb.answer()
 
 
 @router.callback_query(F.data == "adm:store_add")
@@ -116,7 +121,8 @@ async def adm_store_add(cb: CallbackQuery, state: FSMContext):
     if not await _require_admin(cb):
         return
     await state.set_state(StoreAdd.name)
-    await cb.message.answer("Введите название магазина (например: Лэтуаль — ТЦ «Атриум»):")
+    await smart_edit(cb.message, "Введите название магазина (например: Лэтуаль — ТЦ «Атриум»):",
+                     kb.prompt_buttons(None, "st:add:cancel"))
     await cb.answer()
 
 
@@ -124,7 +130,15 @@ async def adm_store_add(cb: CallbackQuery, state: FSMContext):
 async def store_name(message: Message, state: FSMContext):
     await state.update_data(name=message.text.strip()[:200])
     await state.set_state(StoreAdd.address)
-    await message.answer("Введите адрес магазина (или «-», чтобы пропустить):")
+    await message.answer("Введите адрес магазина (или «-», чтобы пропустить):",
+                         reply_markup=kb.prompt_buttons(None, "st:add:cancel"))
+
+
+@router.callback_query(StateFilter(StoreAdd.name, StoreAdd.address), F.data == "st:add:cancel")
+async def store_add_cancel(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await render_stores(cb.message)
+    await cb.answer("Отменено")
 
 
 @router.message(StoreAdd.address, F.text)
@@ -224,15 +238,30 @@ async def tst_add(cb: CallbackQuery, state: FSMContext):
         return
     await state.set_state(TesterAdd.brand)
     await state.update_data(store_id=int(cb.data.rsplit(":", 1)[1]))
-    await cb.message.answer("Бренд тестера (например: Lancôme):")
+    await smart_edit(cb.message, "Бренд тестера (например: Lancôme):",
+                     kb.prompt_buttons(None, "tst:cancel"))
     await cb.answer()
+
+
+@router.callback_query(StateFilter(TesterAdd.brand, TesterAdd.product, TesterAdd.location),
+                       F.data == "tst:cancel")
+async def tst_cancel(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    store_id = data.get("store_id")
+    if store_id:
+        await show_store(cb.message, store_id)
+    else:
+        await render_stores(cb.message)
+    await cb.answer("Отменено")
 
 
 @router.message(TesterAdd.brand, F.text)
 async def tester_brand(message: Message, state: FSMContext):
     await state.update_data(brand=message.text.strip()[:100])
     await state.set_state(TesterAdd.product)
-    await message.answer("Название продукта (например: La Vie Est Belle, 50 мл) или «-»:")
+    await message.answer("Название продукта (например: La Vie Est Belle, 50 мл) или «-»:",
+                         reply_markup=kb.prompt_buttons(None, "tst:cancel"))
 
 
 @router.message(TesterAdd.product, F.text)
@@ -240,7 +269,8 @@ async def tester_product(message: Message, state: FSMContext):
     product = "" if message.text.strip() == "-" else message.text.strip()[:150]
     await state.update_data(product=product)
     await state.set_state(TesterAdd.location)
-    await message.answer("Где стоит тестер (например: полка 3, люкс-зона) или «-»:")
+    await message.answer("Где стоит тестер (например: полка 3, люкс-зона) или «-»:",
+                         reply_markup=kb.prompt_buttons(None, "tst:cancel"))
 
 
 @router.message(TesterAdd.location, F.text)
@@ -260,7 +290,8 @@ async def tester_location(message: Message, state: FSMContext, bot: Bot):
         f"Код: {code}\n"
         f"Ссылка для QR: https://t.me/{username}?start=c-{code}\n\n"
         f"QR-коды для печати — в карточке магазина.",
-        reply_markup=kb.skip_button("➕ Добавить ещё тестер", f"tst:add:{data['store_id']}"),
+        reply_markup=kb.prompt_buttons(f"tst:add:{data['store_id']}", "tst:cancel",
+                                       "➕ Добавить ещё тестер"),
     )
 
 
@@ -277,16 +308,30 @@ async def tst_csv(cb: CallbackQuery, state: FSMContext):
         return
     await state.set_state(CsvImport.waiting)
     await state.update_data(store_id=int(cb.data.rsplit(":", 1)[1]))
-    await cb.message.answer(
+    await smart_edit(
+        cb.message,
         "📥 Импорт тестеров.\n\n"
         "Отправьте сообщение, в каждой строке один тестер в формате:\n"
         "Бренд;Продукт;Место\n\n"
         "Пример:\n"
         "Dior;J'adore, 50мл;Полка 3, люкс\n"
         "Chanel;Bleu de Chanel;Прикассовая зона\n\n"
-        "Продукт и место можно опустить: Dior;;;Полка 1"
+        "Продукт и место можно опустить: Dior;;;Полка 1",
+        kb.prompt_buttons(None, "csv:cancel"),
     )
     await cb.answer()
+
+
+@router.callback_query(StateFilter(CsvImport.waiting), F.data == "csv:cancel")
+async def csv_cancel(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    store_id = data.get("store_id")
+    if store_id:
+        await show_store(cb.message, store_id)
+    else:
+        await render_stores(cb.message)
+    await cb.answer("Отменено")
 
 
 @router.message(CsvImport.waiting, F.text)
@@ -397,11 +442,27 @@ async def emp_add_senior(cb: CallbackQuery, state: FSMContext):
     store_id = int(cb.data.rsplit(":", 1)[1])
     await state.set_state(PersonForward.waiting)
     await state.update_data(store_id=store_id, role=ROLE_SENIOR)
-    await cb.message.answer(
+    await smart_edit(
+        cb.message,
         "⭐️ Назначение старшего магазина.\n\n"
-        "📤 Перешлите сообщение от человека (или пришлите его Telegram ID цифрами)."
+        "📤 Перешлите сообщение от человека (или пришлите его Telegram ID цифрами).",
+        kb.prompt_buttons(None, "pf:cancel"),
     )
     await cb.answer()
+
+
+@router.callback_query(StateFilter(PersonForward.waiting), F.data == "pf:cancel")
+async def pf_cancel(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    role, store_id = data.get("role"), data.get("store_id")
+    if role in (ROLE_CONSULTANT, ROLE_SENIOR) and store_id:
+        await render_personnel(cb.message, store_id)
+    elif role == ROLE_ADMIN:
+        await render_admins(cb.message)
+    else:
+        await adm_globals_render(cb.message)
+    await cb.answer("Отменено")
 
 
 # ---------------------------------------------------------------- глобальные роли
@@ -467,9 +528,11 @@ async def glob_add(cb: CallbackQuery, state: FSMContext):
     await state.set_state(PersonForward.waiting)
     await state.update_data(role=role, store_id=None)
     title = "куратора сети" if role == ROLE_CURATOR else "аналитика"
-    await cb.message.answer(
+    await smart_edit(
+        cb.message,
         f"📤 Назначение {title}.\n\n"
-        "Перешлите сообщение от человека (или пришлите его Telegram ID цифрами)."
+        "Перешлите сообщение от человека (или пришлите его Telegram ID цифрами).",
+        kb.prompt_buttons(None, "pf:cancel"),
     )
     await cb.answer()
 
@@ -529,9 +592,11 @@ async def adm_addadmin(cb: CallbackQuery, state: FSMContext):
         return
     await state.set_state(PersonForward.waiting)
     await state.update_data(role=ROLE_ADMIN, store_id=None)
-    await cb.message.answer(
+    await smart_edit(
+        cb.message,
         "📤 Назначение админа.\n\n"
-        "Перешлите сообщение от человека (или пришлите его Telegram ID цифрами)."
+        "Перешлите сообщение от человека (или пришлите его Telegram ID цифрами).",
+        kb.prompt_buttons(None, "pf:cancel"),
     )
     await cb.answer()
 
@@ -546,9 +611,11 @@ async def emp_fwd_start(cb: CallbackQuery, state: FSMContext):
     await state.set_state(PersonForward.waiting)
     await state.update_data(store_id=int(store_id), role=role)
     title = "консультанта" if role == ROLE_CONSULTANT else "старшего магазина"
-    await cb.message.answer(
+    await smart_edit(
+        cb.message,
         f"📤 Назначение {title}.\n\n"
-        "Перешлите сообщение от человека (или пришлите его Telegram ID цифрами)."
+        "Перешлите сообщение от человека (или пришлите его Telegram ID цифрами).",
+        kb.prompt_buttons(None, "pf:cancel"),
     )
     await cb.answer()
 
