@@ -37,12 +37,20 @@ CREATE TABLE IF NOT EXISTS complaints (
     issue_type     TEXT NOT NULL,
     comment        TEXT NOT NULL DEFAULT '',
     photo_file_id  TEXT,
-    status         TEXT NOT NULL DEFAULT 'new',  -- new | in_progress | resolved
+    status         TEXT NOT NULL DEFAULT 'new',  -- new | in_progress | resolved | rejected
     created_at     TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
     taken_by       INTEGER REFERENCES users(tg_id),
     resolved_at    TEXT,
     resolved_by    INTEGER REFERENCES users(tg_id),
-    resolution     TEXT NOT NULL DEFAULT ''
+    resolution     TEXT NOT NULL DEFAULT '',
+    rejected_by    INTEGER REFERENCES users(tg_id),
+    rejected_at    TEXT,
+    reject_reason  TEXT NOT NULL DEFAULT '',
+    payout_status  TEXT NOT NULL DEFAULT '',    -- '' (ожидает подтверждения) | confirmed | paid
+    payout_confirmed_by INTEGER REFERENCES users(tg_id),
+    payout_confirmed_at TEXT,
+    payout_paid_by INTEGER REFERENCES users(tg_id),
+    payout_paid_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_complaints_store_status ON complaints(store_id, status);
 

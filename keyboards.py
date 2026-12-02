@@ -4,12 +4,22 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from constants import ISSUE_TYPES, ISSUE_LABELS, PROBLEM_TYPES, PROBLEM_LABELS
 
+ACTION_LABELS = {
+    "take": "⏳ Взять в работу",
+    "resolve": "✅ Решено",
+    "reject": "🚫 Отклонить (ложная)",
+    "confirm": "💸 Подтвердить выплату",
+    "paid": "💰 Выплачено",
+}
+
 
 def _b() -> InlineKeyboardBuilder:
     return InlineKeyboardBuilder()
 
 
-def staff_menu() -> InlineKeyboardMarkup:
+# ---------------------------------------------------------------- меню ролей
+
+def consultant_menu() -> InlineKeyboardMarkup:
     b = _b()
     b.button(text="🚶 Начать обход", callback_data="menu:checkup")
     b.button(text="📥 Жалобы магазина", callback_data="menu:complaints")
@@ -17,10 +27,34 @@ def staff_menu() -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
+def senior_menu() -> InlineKeyboardMarkup:
+    b = _b()
+    b.button(text="🚶 Проверка тестеров", callback_data="menu:checkup")
+    b.button(text="📥 Жалобы магазина", callback_data="menu:complaints")
+    b.button(text="💸 Выплаты", callback_data="menu:payouts")
+    b.adjust(1)
+    return b.as_markup()
+
+
+def curator_menu() -> InlineKeyboardMarkup:
+    b = _b()
+    b.button(text="📊 Недельный отчёт", callback_data="menu:report")
+    b.button(text="💸 Выплаты", callback_data="menu:payouts")
+    b.button(text="📥 Жалобы", callback_data="menu:complaints")
+    b.adjust(1)
+    return b.as_markup()
+
+
+def analyst_menu() -> InlineKeyboardMarkup:
+    b = _b()
+    b.button(text="📊 Статистика", callback_data="adm:stats")
+    b.button(text="📥 Жалобы (просмотр)", callback_data="menu:complaints")
+    b.adjust(1)
+    return b.as_markup()
+
+
 def admin_menu() -> InlineKeyboardMarkup:
     b = _b()
-    b.button(text="🚶 Начать обход", callback_data="menu:checkup")
-    b.button(text="📥 Жалобы", callback_data="menu:complaints")
     b.button(text="🛠 Админ-панель", callback_data="menu:admin")
     b.adjust(1)
     return b.as_markup()
@@ -29,11 +63,14 @@ def admin_menu() -> InlineKeyboardMarkup:
 def admin_panel() -> InlineKeyboardMarkup:
     b = _b()
     b.button(text="🏬 Магазины", callback_data="adm:stores")
+    b.button(text="🎖 Кураторы и аналитики", callback_data="adm:globals")
     b.button(text="👑 Админы", callback_data="adm:admins")
     b.button(text="📊 Статистика", callback_data="adm:stats")
     b.adjust(1)
     return b.as_markup()
 
+
+# ---------------------------------------------------------------- жалоба покупателя
 
 def issue_buttons() -> InlineKeyboardMarkup:
     b = _b()
@@ -57,6 +94,8 @@ def confirm_buttons() -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
+# ---------------------------------------------------------------- обход
+
 def checkup_buttons() -> InlineKeyboardMarkup:
     b = _b()
     b.button(text="✅ ОК", callback_data="chk:ans:ok")
@@ -77,13 +116,15 @@ def problem_buttons() -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
-def complaint_actions(complaint_id: int, status: str) -> InlineKeyboardMarkup | None:
-    b = _b()
-    if status == "new":
-        b.button(text="⏳ Взять в работу", callback_data=f"cmp:take:{complaint_id}")
-    if status in ("new", "in_progress"):
-        b.button(text="✅ Решено", callback_data=f"cmp:done:{complaint_id}")
-    if not b.buttons:
+# ---------------------------------------------------------------- действия с жалобой
+
+def complaint_actions(complaint_id: int, perms: set[str]) -> InlineKeyboardMarkup | None:
+    """Кнопки строго по набору разрешений (см. services.complaints.action_perms)."""
+    if not perms:
         return None
+    b = _b()
+    for action in ("take", "resolve", "reject", "confirm", "paid"):
+        if action in perms:
+            b.button(text=ACTION_LABELS[action], callback_data=f"cmp:{action}:{complaint_id}")
     b.adjust(1)
     return b.as_markup()

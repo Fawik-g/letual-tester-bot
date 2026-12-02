@@ -11,7 +11,7 @@ from aiogram.types import BotCommand, ErrorEvent
 import db
 from config import BOT_TOKEN, PROXY_URL
 from handlers import admin, common, employee
-from scheduler import reminder_loop
+from scheduler import scheduler_loop
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +68,7 @@ async def main() -> None:
             pass
         return True  # ошибка обработана — поллинг продолжается
 
-    reminder = asyncio.create_task(reminder_loop(bot))
+    reminder = asyncio.create_task(scheduler_loop(bot))
     try:
         await dp.start_polling(bot)
     finally:

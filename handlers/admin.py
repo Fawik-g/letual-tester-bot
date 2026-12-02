@@ -1,4 +1,4 @@
-"""Админ-панель: магазины, тестеры, сотрудники, админы, инвайт-коды, QR-коды, статистика."""
+"""Админ-панель: магазины, тестеры, персонал, кураторы/аналитики, инвайт-коды, QR, статистика."""
 import secrets
 
 from aiogram import Bot, F, Router
@@ -11,9 +11,12 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 import db
 import keyboards as kb
 import services.qr as qr
+import services.reports as reports
 import services.users as users
 from config import admin_ids
 from constants import COMPLAINT_STATUS
+from services.users import (ROLE_ADMIN, ROLE_ANALYST, ROLE_CONSULTANT,
+                            ROLE_CURATOR, ROLE_CUSTOMER, ROLE_SENIOR)
 
 router = Router()
 
@@ -35,11 +38,8 @@ class CsvImport(StatesGroup):
     waiting = State()
 
 
-class EmpForward(StatesGroup):
-    waiting = State()
-
-
-class AdminForward(StatesGroup):
+class PersonForward(StatesGroup):
+    """Назначение роли по пересланному сообщению или Telegram ID."""
     waiting = State()
 
 
@@ -60,6 +60,15 @@ async def _require_admin(event) -> bool:
             await event.answer("Только для администраторов", show_alert=True)
         return False
     return True
+
+
+async def _require_stats_viewer(event) -> bool:
+    """Статистика: админ, куратор, аналитик."""
+    user = await users.get(event.from_user.id)
+    ok = users.is_admin(user, event.from_user.id) or users.role(user) in (ROLE_CURATOR, ROLE_ANALYST)
+    if not ok and isinstance(event, CallbackQuery):
+        await event.answer("Статистика: админ, куратор или аналитик", show_alert=True)
+    return ok
 
 
 # ---------------------------------------------------------------- вход
@@ -144,20 +153,22 @@ async def show_store(message: Message, store_id: int) -> None:
     testers = await db.fetchone(
         "SELECT COUNT(*) AS n FROM testers WHERE store_id = ? AND is_active = 1", (store_id,)
     )
-    employees = await db.fetchall(
-        "SELECT full_name FROM users WHERE role = 'employee' AND store_id = ?", (store_id,)
-    )
+    consultants = await users.store_consultants(store_id)
+    seniors = await users.store_seniors(store_id)
     text = [
         f"🏬 {store['name']}",
         f"📍 {store['address'] or '—'}",
         f"🧪 Активных тестеров: {testers['n']}",
-        f"👥 Сотрудники: " + (", ".join(e["full_name"] for e in employees) if employees else "не добавлены"),
+        f"🧑‍💼 Консультанты: "
+        + (", ".join(c["full_name"] for c in consultants) if consultants else "нет"),
+        f"⭐️ Старшие: "
+        + (", ".join(s["full_name"] for s in seniors) if seniors else "нет"),
     ]
     b = InlineKeyboardBuilder()
     b.button(text="🧪 Тестеры", callback_data=f"tst:list:{store_id}")
     b.button(text="➕ Добавить тестер", callback_data=f"tst:add:{store_id}")
     b.button(text="📥 Импорт тестеров списком", callback_data=f"tst:csv:{store_id}")
-    b.button(text="👥 Сотрудники", callback_data=f"emp:s:{store_id}")
+    b.button(text="👥 Персонал магазина", callback_data=f"emp:s:{store_id}")
     b.button(text="🖨 QR-коды магазина", callback_data=f"qr:s:{store_id}")
     b.button(text="⬅️ К магазинам", callback_data="adm:stores")
     b.adjust(1)
@@ -303,82 +314,40 @@ async def csv_import(message: Message, state: FSMContext):
                          + (f", пропущено строк: {skipped}" if skipped else ""))
 
 
-# ---------------------------------------------------------------- инвайт-коды
-
-@router.callback_query(F.data.startswith("inv:s:"))
-async def inv_show(cb: CallbackQuery):
-    if not await _require_admin(cb):
-        return
-    store_id = int(cb.data.rsplit(":", 1)[1])
-    invites = await db.fetchall(
-        "SELECT * FROM invite_codes WHERE store_id = ? AND is_active = 1 ORDER BY id DESC",
-        (store_id,),
-    )
-    b = InlineKeyboardBuilder()
-    for i in invites:
-        b.button(text=f"🚫 Отключить {i['code']}", callback_data=f"inv:off:{i['id']}")
-    b.button(text="➕ Новый код", callback_data=f"inv:new:{store_id}")
-    b.button(text="⬅️ К магазину", callback_data=f"stv:{store_id}")
-    b.adjust(1)
-    codes = "\n".join(f"• {i['code']}" for i in invites) or "Активных кодов нет."
-    await cb.message.answer(
-        f"🎫 Инвайт-коды магазина.\n\n{codes}\n\n"
-        "Сотрудник вводит код в боте по команде /staff и закрепляется за магазином.",
-        reply_markup=b.as_markup(),
-    )
-    await cb.answer()
-
-
-@router.callback_query(F.data.startswith("inv:new:"))
-async def inv_new(cb: CallbackQuery, bot: Bot):
-    if not await _require_admin(cb):
-        return
-    store_id = int(cb.data.rsplit(":", 1)[1])
-    code = "".join(secrets.choice(INVITE_ALPHABET) for _ in range(8))
-    await db.execute("INSERT INTO invite_codes (code, store_id) VALUES (?, ?)", (code, store_id))
-    username = (await bot.me()).username
-    await cb.message.answer(
-        f"🎫 Новый код: {code}\n\n"
-        f"Передайте сотруднику ссылку и код:\n"
-        f"1) Открыть бота: https://t.me/{username}?start=staff\n"
-        f"2) Ввести код: {code}"
-    )
-    await cb.answer()
-
-
-@router.callback_query(F.data.startswith("inv:off:"))
-async def inv_off(cb: CallbackQuery):
-    if not await _require_admin(cb):
-        return
-    await db.execute("UPDATE invite_codes SET is_active = 0 WHERE id = ?",
-                     (int(cb.data.rsplit(":", 1)[1]),))
-    await cb.answer("Код отключён")
-
-
-# ---------------------------------------------------------------- сотрудники
+# ---------------------------------------------------------------- персонал магазина
 
 @router.callback_query(F.data.startswith("emp:s:"))
 async def emp_show(cb: CallbackQuery):
     if not await _require_admin(cb):
         return
-    await render_employees(cb.message, int(cb.data.rsplit(":", 1)[1]))
+    await render_personnel(cb.message, int(cb.data.rsplit(":", 1)[1]))
     await cb.answer()
 
 
-async def render_employees(message: Message, store_id: int) -> None:
+async def render_personnel(message: Message, store_id: int) -> None:
     store = await db.fetchone("SELECT * FROM stores WHERE id = ?", (store_id,))
-    employees = await users.store_employees(store_id)
-    lines = [f"👥 Сотрудники «{store['name']}»: {len(employees)}"]
-    for e in employees:
-        who = e["full_name"] + (f" (@{e['username']})" if e["username"] else "")
-        lines.append(f"• {who}")
-    if not employees:
+    consultants = await users.store_consultants(store_id)
+    seniors = await users.store_seniors(store_id)
+
+    lines = [f"👥 Персонал «{store['name']}»:"]
+    b = InlineKeyboardBuilder()
+    if seniors:
+        lines.append("⭐️ Старшие:")
+        for s in seniors:
+            who = s["full_name"] + (f" (@{s['username']})" if s["username"] else "")
+            lines.append(f"   • {who}")
+            b.button(text=f"🚫 Снять старшего: {s['full_name']}", callback_data=f"emp:rm:{s['tg_id']}")
+    if consultants:
+        lines.append("🧑‍💼 Консультанты:")
+        for c in consultants:
+            who = c["full_name"] + (f" (@{c['username']})" if c["username"] else "")
+            lines.append(f"   • {who}")
+            b.button(text=f"🚫 Убрать {c['full_name']}", callback_data=f"emp:rm:{c['tg_id']}")
+    if not seniors and not consultants:
         lines.append("Пока никого — добавьте первым.")
 
-    b = InlineKeyboardBuilder()
-    for e in employees:
-        b.button(text=f"🚫 Убрать {e['full_name']}", callback_data=f"emp:rm:{e['tg_id']}")
-    b.button(text="➕ Добавить сотрудника", callback_data=f"emp:add:{store_id}")
+    b.button(text="🧑‍💼 ➕ Консультант", callback_data=f"emp:addc:{store_id}")
+    b.button(text="⭐️ ➕ Старший", callback_data=f"emp:adds:{store_id}")
     b.button(text="⬅️ К магазину", callback_data=f"stv:{store_id}")
     b.adjust(1)
     await message.answer("\n".join(lines), reply_markup=b.as_markup())
@@ -390,82 +359,117 @@ async def emp_remove(cb: CallbackQuery):
         return
     tg_id = int(cb.data.rsplit(":", 1)[1])
     target = await users.get(tg_id)
-    if not target or target["role"] != "employee":
-        return await cb.answer("Уже не сотрудник")
+    if not target or target["role"] not in (ROLE_CONSULTANT, ROLE_SENIOR):
+        return await cb.answer("Уже не в персонале")
     store_id = target["store_id"]
     await users.demote_to_customer(tg_id)
     if store_id:
-        await render_employees(cb.message, store_id)
-    await cb.answer(f"Убран: {target['full_name']}")
+        await render_personnel(cb.message, store_id)
+    await cb.answer(f"Снят: {target['full_name']}")
 
 
-@router.callback_query(F.data.startswith("emp:add:"))
-async def emp_add_menu(cb: CallbackQuery):
+@router.callback_query(F.data.startswith("emp:addc:"))
+async def emp_add_consultant(cb: CallbackQuery):
     if not await _require_admin(cb):
         return
     store_id = int(cb.data.rsplit(":", 1)[1])
     b = InlineKeyboardBuilder()
     b.button(text="🎫 Инвайт-код (для передачи на месте)", callback_data=f"inv:s:{store_id}")
-    b.button(text="📤 Переслать сообщение сотрудника", callback_data=f"emp:fwd:{store_id}")
+    b.button(text="📤 Переслать сообщение консультанта", callback_data=f"emp:fwd:{store_id}:{ROLE_CONSULTANT}")
     b.button(text="⬅️ Назад", callback_data=f"emp:s:{store_id}")
     b.adjust(1)
     await cb.message.answer(
-        "➕ Как добавить сотрудника?\n\n"
+        "🧑‍💼 Добавление консультанта:\n\n"
         "🎫 Инвайт-код — сгенерируйте код и передайте человеку (ссылка + код).\n"
-        "📤 Переслать сообщение — перешлите сюда любое сообщение от этого человека, "
-        "бот сам определит автора. Попросите человека сначала нажать /start у бота.",
+        "📤 Переслать сообщение — перешлите сюда любое сообщение от человека, "
+        "бот определит автора сам. Попросите человека сначала нажать /start у бота.",
         reply_markup=b.as_markup(),
     )
     await cb.answer()
 
 
-@router.callback_query(F.data.startswith("emp:fwd:"))
-async def emp_fwd_start(cb: CallbackQuery, state: FSMContext):
+@router.callback_query(F.data.startswith("emp:adds:"))
+async def emp_add_senior(cb: CallbackQuery, state: FSMContext):
     if not await _require_admin(cb):
         return
-    await state.set_state(EmpForward.waiting)
-    await state.update_data(store_id=int(cb.data.rsplit(":", 1)[1]))
+    store_id = int(cb.data.rsplit(":", 1)[1])
+    await state.set_state(PersonForward.waiting)
+    await state.update_data(store_id=store_id, role=ROLE_SENIOR)
     await cb.message.answer(
-        "📤 Перешлите сообщение от будущего сотрудника.\n\n"
-        "Не удаётся (автор скрыт)? Пришлите его Telegram ID цифрами."
+        "⭐️ Назначение старшего магазина.\n\n"
+        "📤 Перешлите сообщение от человека (или пришлите его Telegram ID цифрами)."
     )
     await cb.answer()
 
 
-@router.message(EmpForward.waiting)
-async def emp_forward(message: Message, state: FSMContext):
-    data = await state.get_data()
-    store_id = data.get("store_id")
-    if not store_id:
-        await state.clear()
+# ---------------------------------------------------------------- глобальные роли
+
+@router.callback_query(F.data == "adm:globals")
+async def adm_globals(cb: CallbackQuery):
+    if not await _require_admin(cb):
         return
+    curators = await users.curators()
+    analysts = await users.analysts()
 
-    origin = forward_origin_user(message)
-    text = (message.text or "").strip()
-    if origin:
-        tg_id, name, username = origin.id, origin.full_name, origin.username
-    elif text.isdigit() and 3 <= len(text) <= 15:
-        tg_id, name, username = int(text), "", None
-    else:
-        return await message.answer(
-            "Автор пересылки скрыт настройками приватности Telegram.\n"
-            "Пришлите Telegram ID цифрами (узнать: @userinfobot) — или используйте инвайт-код."
-        )
+    lines = ["🎖 Кураторы и аналитики сети:"]
+    b = InlineKeyboardBuilder()
+    if curators:
+        lines.append("🎖 Кураторы (отчёты, бюджет бонусов):")
+        for u in curators:
+            who = u["full_name"] + (f" (@{u['username']})" if u["username"] else "")
+            lines.append(f"   • {who}")
+            b.button(text=f"🚫 Снять куратора: {u['full_name']}", callback_data=f"glob:rm:{u['tg_id']}")
+    if analysts:
+        lines.append("📈 Аналитики (только чтение):")
+        for u in analysts:
+            who = u["full_name"] + (f" (@{u['username']})" if u["username"] else "")
+            lines.append(f"   • {who}")
+            b.button(text=f"🚫 Снять аналитика: {u['full_name']}", callback_data=f"glob:rm:{u['tg_id']}")
+    if not curators and not analysts:
+        lines.append("Пока никого — добавьте первым.")
 
-    existing = await users.get(tg_id)
-    if existing and existing["role"] == "admin":
-        return await message.answer("Этот человек уже админ — сотрудником его делать не нужно.")
+    b.button(text="🎖 ➕ Куратор", callback_data="glob:add:curator")
+    b.button(text="📈 ➕ Аналитик", callback_data="glob:add:analyst")
+    b.button(text="⬅️ К панели", callback_data="menu:admin")
+    b.adjust(1)
+    await cb.message.answer("\n".join(lines), reply_markup=b.as_markup())
+    await cb.answer()
 
-    moved = bool(existing and existing["role"] == "employee" and existing["store_id"] != store_id)
-    await users.promote_employee(tg_id, store_id, name, username)
-    store = await db.fetchone("SELECT name FROM stores WHERE id = ?", (store_id,))
-    await state.clear()
-    who = name or (existing or {}).get("full_name") or f"ID {tg_id}"
-    await message.answer(
-        f"✅ {who} — сотрудник магазина «{store['name']}»"
-        + (" (переназначен с другого магазина)" if moved else "") + ".\n"
-        f"Попросите его открыть бота и нажать /start — появится меню обхода и жалоб."
+
+@router.callback_query(F.data.startswith("glob:rm:"))
+async def glob_remove(cb: CallbackQuery):
+    if not await _require_admin(cb):
+        return
+    tg_id = int(cb.data.rsplit(":", 1)[1])
+    target = await users.get(tg_id)
+    if not target or target["role"] not in (ROLE_CURATOR, ROLE_ANALYST):
+        return await cb.answer("Роль уже снята")
+    await users.demote_to_customer(tg_id)
+    await adm_globals_render(cb.message)
+    await cb.answer(f"Снята роль: {target['full_name']}")
+
+
+async def adm_globals_render(message: Message) -> None:
+    curators = await users.curators()
+    analysts = await users.analysts()
+    lines = ["🎖 Кураторы: " + (", ".join(u["full_name"] for u in curators) or "нет")]
+    lines.append("📈 Аналитики: " + (", ".join(u["full_name"] for u in analysts) or "нет"))
+    await message.answer("\n".join(lines))
+
+
+@router.callback_query(F.data.startswith("glob:add:"))
+async def glob_add(cb: CallbackQuery, state: FSMContext):
+    if not await _require_admin(cb):
+        return
+    role = cb.data.rsplit(":", 1)[1]
+    await state.set_state(PersonForward.waiting)
+    await state.update_data(role=role, store_id=None)
+    title = "куратора сети" if role == ROLE_CURATOR else "аналитика"
+    await cb.message.answer(
+        f"📤 Назначение {title}.\n\n"
+        "Перешлите сообщение от человека (или пришлите его Telegram ID цифрами)."
     )
+    await cb.answer()
 
 
 # ---------------------------------------------------------------- админы
@@ -483,7 +487,7 @@ async def render_admins(message: Message) -> None:
     admins = await users.db_admins()
     known = {a["tg_id"] for a in admins}
 
-    lines = ["👑 Админы:"]
+    lines = ["👑 Админы (технические):"]
     b = InlineKeyboardBuilder()
     for a in admins:
         who = a["full_name"] + (f" (@{a['username']})" if a["username"] else "")
@@ -510,7 +514,7 @@ async def adm_rmadmin(cb: CallbackQuery):
     if tg_id == cb.from_user.id:
         return await cb.answer("Нельзя снять права с себя", show_alert=True)
     target = await users.get(tg_id)
-    if not target or target["role"] != "admin":
+    if not target or target["role"] != ROLE_ADMIN:
         return await cb.answer("Он уже не админ")
     await users.demote_to_customer(tg_id)
     await render_admins(cb.message)
@@ -521,16 +525,41 @@ async def adm_rmadmin(cb: CallbackQuery):
 async def adm_addadmin(cb: CallbackQuery, state: FSMContext):
     if not await _require_admin(cb):
         return
-    await state.set_state(AdminForward.waiting)
+    await state.set_state(PersonForward.waiting)
+    await state.update_data(role=ROLE_ADMIN, store_id=None)
     await cb.message.answer(
-        "📤 Перешлите сообщение от будущего админа.\n\n"
-        "Не удаётся (автор скрыт)? Пришлите его Telegram ID цифрами."
+        "📤 Назначение админа.\n\n"
+        "Перешлите сообщение от человека (или пришлите его Telegram ID цифрами)."
     )
     await cb.answer()
 
 
-@router.message(AdminForward.waiting)
-async def adm_forward(message: Message, state: FSMContext):
+# ---------------------------------------------------------------- назначение по пересылке/ID
+
+@router.callback_query(F.data.startswith("emp:fwd:"))
+async def emp_fwd_start(cb: CallbackQuery, state: FSMContext):
+    if not await _require_admin(cb):
+        return
+    _, _, store_id, role = cb.data.split(":")
+    await state.set_state(PersonForward.waiting)
+    await state.update_data(store_id=int(store_id), role=role)
+    title = "консультанта" if role == ROLE_CONSULTANT else "старшего магазина"
+    await cb.message.answer(
+        f"📤 Назначение {title}.\n\n"
+        "Перешлите сообщение от человека (или пришлите его Telegram ID цифрами)."
+    )
+    await cb.answer()
+
+
+@router.message(PersonForward.waiting)
+async def person_forward(message: Message, state: FSMContext):
+    data = await state.get_data()
+    role = data.get("role")
+    store_id = data.get("store_id")
+    if not role:
+        await state.clear()
+        return
+
     origin = forward_origin_user(message)
     text = (message.text or "").strip()
     if origin:
@@ -542,13 +571,82 @@ async def adm_forward(message: Message, state: FSMContext):
             "Автор пересылки скрыт настройками приватности Telegram.\n"
             "Пришлите Telegram ID цифрами (узнать: @userinfobot)."
         )
-    await users.promote_admin(tg_id, name, username)
+
+    existing = await users.get(tg_id)
+    if existing and existing["role"] == ROLE_ADMIN and role != ROLE_ADMIN:
+        return await message.answer("Этот человек админ — менять его роль здесь не нужно.")
+
+    await users.promote(tg_id, role, store_id, name, username)
     await state.clear()
-    who = name or f"ID {tg_id}"
+
+    role_title = {
+        ROLE_CONSULTANT: "консультант",
+        ROLE_SENIOR: "старший магазина",
+        ROLE_CURATOR: "куратор сети",
+        ROLE_ANALYST: "аналитик",
+        ROLE_ADMIN: "админ",
+    }[role]
+    who = name or (existing or {}).get("full_name") or f"ID {tg_id}"
+    extra = ""
+    if role in (ROLE_CONSULTANT, ROLE_SENIOR) and store_id:
+        store = await db.fetchone("SELECT name FROM stores WHERE id = ?", (store_id,))
+        extra = f" магазина «{store['name']}»"
     await message.answer(
-        f"✅ {who} теперь админ. Попросите его открыть бота и нажать /start — "
-        f"появится кнопка «Админ-панель» (или команда /admin)."
+        f"✅ {who} — {role_title}{extra}.\n"
+        "Попросите его открыть бота и нажать /start — меню появится автоматически."
     )
+
+
+# ---------------------------------------------------------------- инвайт-коды
+
+@router.callback_query(F.data.startswith("inv:s:"))
+async def inv_show(cb: CallbackQuery):
+    if not await _require_admin(cb):
+        return
+    store_id = int(cb.data.rsplit(":", 1)[1])
+    invites = await db.fetchall(
+        "SELECT * FROM invite_codes WHERE store_id = ? AND is_active = 1 ORDER BY id DESC",
+        (store_id,),
+    )
+    b = InlineKeyboardBuilder()
+    for i in invites:
+        b.button(text=f"🚫 Отключить {i['code']}", callback_data=f"inv:off:{i['id']}")
+    b.button(text="➕ Новый код", callback_data=f"inv:new:{store_id}")
+    b.button(text="⬅️ К магазину", callback_data=f"stv:{store_id}")
+    b.adjust(1)
+    codes = "\n".join(f"• {i['code']}" for i in invites) or "Активных кодов нет."
+    await cb.message.answer(
+        f"🎫 Инвайт-коды магазина (вход для консультантов).\n\n{codes}\n\n"
+        "Человек вводит код в боте по команде /staff и становится консультантом магазина.",
+        reply_markup=b.as_markup(),
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("inv:new:"))
+async def inv_new(cb: CallbackQuery, bot: Bot):
+    if not await _require_admin(cb):
+        return
+    store_id = int(cb.data.rsplit(":", 1)[1])
+    code = "".join(secrets.choice(INVITE_ALPHABET) for _ in range(8))
+    await db.execute("INSERT INTO invite_codes (code, store_id) VALUES (?, ?)", (code, store_id))
+    username = (await bot.me()).username
+    await cb.message.answer(
+        f"🎫 Новый код: {code}\n\n"
+        f"Передайте консультанту ссылку и код:\n"
+        f"1) Открыть бота: https://t.me/{username}?start=staff\n"
+        f"2) Ввести код: {code}"
+    )
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("inv:off:"))
+async def inv_off(cb: CallbackQuery):
+    if not await _require_admin(cb):
+        return
+    await db.execute("UPDATE invite_codes SET is_active = 0 WHERE id = ?",
+                     (int(cb.data.rsplit(":", 1)[1]),))
+    await cb.answer("Код отключён")
 
 
 # ---------------------------------------------------------------- QR
@@ -585,45 +683,20 @@ async def qr_store(cb: CallbackQuery):
 
 @router.callback_query(F.data == "adm:stats")
 async def adm_stats(cb: CallbackQuery):
-    if not await _require_admin(cb):
+    if not await _require_stats_viewer(cb):
         return
-    await cb.message.answer(await build_stats())
+    await cb.message.answer(await reports.weekly_report() + "\n\n" + await build_stats())
     await cb.answer()
 
 
 async def build_stats() -> str:
-    rows = await db.fetchall(
-        """SELECT s.name,
-                  COUNT(*) AS total,
-                  SUM(c.status != 'resolved') AS open_cnt,
-                  SUM(c.status = 'resolved') AS resolved_cnt,
-                  AVG(CASE WHEN c.resolved_at IS NOT NULL
-                      THEN (julianday(c.resolved_at) - julianday(c.created_at)) * 24 END) AS avg_h
-           FROM complaints c
-           JOIN stores s ON s.id = c.store_id
-           WHERE c.created_at >= datetime('now', 'localtime', '-7 days')
-           GROUP BY s.id
-           ORDER BY total DESC"""
-    )
-    total_all = sum(r["total"] for r in rows)
-    lines = [f"📊 Статистика за 7 дней", "", f"Жалоб всего: {total_all}"]
-    if rows:
-        for r in rows:
-            avg = f", ср. решение {r['avg_h']:.1f} ч" if r["avg_h"] is not None else ""
-            lines.append(
-                f"• {r['name']}: {r['total']} жалоб "
-                f"(открыто {r['open_cnt']}, решено {r['resolved_cnt']}{avg})"
-            )
-    else:
-        lines.append("Жалоб пока не было.")
-
     checkup_rows = await db.fetchall(
         """SELECT s.name, COUNT(*) AS n
            FROM checkups ck JOIN stores s ON s.id = ck.store_id
            WHERE ck.day >= date('now', 'localtime', '-7 days')
            GROUP BY s.id ORDER BY n DESC"""
     )
-    lines += ["", f"Обходы за 7 дней: {sum(r['n'] for r in checkup_rows)}"]
+    lines = [f"Обходы за 7 дней: {sum(r['n'] for r in checkup_rows)}"]
     for r in checkup_rows:
         lines.append(f"• {r['name']}: {r['n']}")
 
@@ -637,11 +710,11 @@ async def build_stats() -> str:
     marks = ", ".join(f"{'✅' if s['name'] in done else '❌'} {s['name']}" for s in stores)
     lines += ["", f"Обход сегодня: {marks or '—'}"]
 
-    open_by_status = await db.fetchall(
+    by_status = await db.fetchall(
         "SELECT status, COUNT(*) AS n FROM complaints GROUP BY status"
     )
-    if open_by_status:
+    if by_status:
         lines += ["", "Все жалобы (за всё время): " + ", ".join(
-            f"{COMPLAINT_STATUS.get(r['status'], r['status'])}: {r['n']}" for r in open_by_status
+            f"{COMPLAINT_STATUS.get(r['status'], r['status'])}: {r['n']}" for r in by_status
         )]
     return "\n".join(lines)

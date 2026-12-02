@@ -1,4 +1,4 @@
-"""Роль сотрудника: ежедневный обход тестеров и работа с жалобами."""
+"""Обход тестеров, работа с жалобами: консультант, старший, куратор, аналитик."""
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -10,8 +10,10 @@ import keyboards as kb
 import notifier
 import services.checkups as checkups
 import services.complaints as complaints
+import services.reports as reports
 import services.users as users
-from constants import CHECK_LABELS
+from constants import CHECK_LABELS, COMPLAINT_VIEW_ROLES, CHECKUP_ROLES
+from services.users import ROLE_CURATOR, ROLE_SENIOR
 
 router = Router()
 
@@ -24,46 +26,134 @@ class ResolveNote(StatesGroup):
     note = State()
 
 
-async def _staff_user(event) -> dict | None:
+class RejectNote(StatesGroup):
+    note = State()
+
+
+# ---------------------------------------------------------------- гварды
+
+async def user_or_none(event) -> dict | None:
     user = await users.get(event.from_user.id)
-    return user if users.is_staff(user) else None
+    return user if user else None
 
 
-def _can_handle(user: dict, complaint: dict) -> bool:
-    return user["role"] == "admin" or user["store_id"] == complaint["store_id"]
+def in_roles(user: dict | None, roles: tuple[str, ...]) -> bool:
+    return bool(user) and user["role"] in roles
+
+
+def _can_touch_store(user: dict, complaint: dict) -> bool:
+    """Куратор работает со всеми магазинами, остальные — со своим."""
+    return user["role"] == ROLE_CURATOR or user["store_id"] == complaint["store_id"]
+
+
+async def markup_for(user: dict, c: dict):
+    perms = complaints.action_perms(user, c)
+    return kb.complaint_actions(c["id"], perms)
+
+
+async def send_complaint_card(message_from: Bot | Message | CallbackQuery, chat_id, user: dict, c: dict):
+    markup = await markup_for(user, c)
+    text = complaints.card(c)
+    if isinstance(message_from, Bot):
+        if c["photo_file_id"]:
+            await message_from.send_photo(chat_id, c["photo_file_id"], caption=text, reply_markup=markup)
+        else:
+            await message_from.send_message(chat_id, text, reply_markup=markup)
+    else:
+        m = message_from.message
+        if c["photo_file_id"]:
+            await m.answer_photo(c["photo_file_id"], caption=text, reply_markup=markup)
+        else:
+            await m.answer(text, reply_markup=markup)
 
 
 # ---------------------------------------------------------------- меню
 
 @router.callback_query(F.data == "menu:checkup")
 async def menu_checkup(cb: CallbackQuery, state: FSMContext):
-    user = await _staff_user(cb)
-    if not user:
-        return await cb.answer("Нет доступа. Войдите как сотрудник: /staff", show_alert=True)
+    user = await user_or_none(cb)
+    if not in_roles(user, CHECKUP_ROLES):
+        return await cb.answer("Обход доступен консультантам и старшим магазина", show_alert=True)
     await state.clear()
-    if user["store_id"]:
-        return await begin_checkup(cb, state, user["store_id"])
-    # админ без магазина — выбирает магазин
-    stores = await db.fetchall("SELECT * FROM stores ORDER BY name")
-    if not stores:
-        await cb.message.answer("Магазинов ещё нет — попросите админа добавить их в панели /admin.")
-        return await cb.answer()
-    b = InlineKeyboardBuilder()
-    for s in stores:
-        b.button(text=s["name"], callback_data=f"chk:start:{s['id']}")
-    b.adjust(1)
-    await cb.message.answer("Выберите магазин для обхода:", reply_markup=b.as_markup())
+    return await begin_checkup(cb, state, user["store_id"])
+
+
+@router.callback_query(F.data == "menu:complaints")
+async def menu_complaints(cb: CallbackQuery, state: FSMContext):
+    user = await user_or_none(cb)
+    if not in_roles(user, COMPLAINT_VIEW_ROLES):
+        return await cb.answer("Нет доступа", show_alert=True)
+    await state.clear()
+    if user["role"] == ROLE_CURATOR:
+        stores = await db.fetchall("SELECT * FROM stores ORDER BY name")
+        if not stores:
+            await cb.message.answer("Магазинов пока нет.")
+            return await cb.answer()
+        b = InlineKeyboardBuilder()
+        for s in stores:
+            b.button(text=s["name"], callback_data=f"cmp:list:{s['id']}")
+        b.adjust(1)
+        await cb.message.answer("Выберите магазин:", reply_markup=b.as_markup())
+    else:
+        await list_complaints(cb.message, user, user["store_id"])
     await cb.answer()
 
 
-@router.callback_query(F.data.startswith("chk:start:"))
-async def chk_start(cb: CallbackQuery, state: FSMContext):
-    user = await _staff_user(cb)
-    if not user or user["role"] != "admin":
+@router.callback_query(F.data.startswith("cmp:list:"))
+async def cmp_list(cb: CallbackQuery):
+    user = await user_or_none(cb)
+    if not in_roles(user, COMPLAINT_VIEW_ROLES):
         return await cb.answer("Нет доступа", show_alert=True)
-    store_id = int(cb.data.rsplit(":", 1)[1])
-    await begin_checkup(cb, state, store_id)
+    if user["role"] != ROLE_CURATOR and user["store_id"] != int(cb.data.rsplit(":", 1)[1]):
+        return await cb.answer("Это не ваш магазин", show_alert=True)
+    await list_complaints(cb.message, user, int(cb.data.rsplit(":", 1)[1]))
+    await cb.answer()
 
+
+async def list_complaints(message: Message, user: dict, store_id: int) -> None:
+    items = await complaints.open_for_store(store_id)
+    if not items:
+        await message.answer("Открытых жалоб нет 🎉")
+        return
+    await message.answer(f"📥 Открытых жалоб: {len(items)}")
+    for c in items:
+        await send_complaint_card(message, None, user, c)
+
+
+@router.callback_query(F.data == "menu:report")
+async def menu_report(cb: CallbackQuery):
+    user = await user_or_none(cb)
+    if not in_roles(user, (ROLE_CURATOR,)):
+        return await cb.answer("Отчёт доступен куратору", show_alert=True)
+    await cb.message.answer(await reports.weekly_report())
+    await cb.answer()
+
+
+@router.callback_query(F.data == "menu:payouts")
+async def menu_payouts(cb: CallbackQuery):
+    user = await user_or_none(cb)
+    if not in_roles(user, (ROLE_SENIOR, ROLE_CURATOR)):
+        return await cb.answer("Выплаты доступны старшим и куратору", show_alert=True)
+    store_id = None if user["role"] == ROLE_CURATOR else user["store_id"]
+
+    pending = await complaints.payout_queue(store_id)
+    confirmed = await complaints.confirmed_queue(store_id)
+    if not pending and not confirmed:
+        await cb.message.answer("Очередей выплат нет 🎉")
+        return await cb.answer()
+
+    if pending:
+        await cb.message.answer(f"💸 Ожидают подтверждения: {len(pending)}")
+        for c in pending:
+            await send_complaint_card(cb, None, user, c)
+    if confirmed:
+        await cb.message.answer(f"💵 К выплате (уже подтверждены): {len(confirmed)}")
+        for c in confirmed:
+            await send_complaint_card(cb, None, user, c)
+    await cb.answer()
+
+
+# ---------------------------------------------------------------- обход
 
 async def begin_checkup(cb: CallbackQuery, state: FSMContext, store_id: int) -> None:
     testers = await checkups.active_testers(store_id)
@@ -81,11 +171,13 @@ async def begin_checkup(cb: CallbackQuery, state: FSMContext, store_id: int) -> 
         "idx": 0,
         "card_msg_id": None,
     })
+    role_note = ("\n⭐️ Это личная проверка старшего — учитывается в недельном отчёте."
+                 if users.role(await users.get(cb.from_user.id)) == ROLE_SENIOR else "")
     prefix = ""
     if open_cmps:
         prefix = (f"⚠️ По магазину {len(open_cmps)} открытых жалоб — "
                   f"посмотрите их в разделе «Жалобы».\n\n")
-    await cb.message.answer(prefix + "🚶 Обход начат. Отмечайте состояние каждого тестера.")
+    await cb.message.answer(prefix + "🚶 Обход начат. Отмечайте состояние каждого тестера." + role_note)
     await send_card(cb.bot, cb.from_user.id, state)
     await cb.answer()
 
@@ -128,11 +220,11 @@ async def finish_checkup(bot: Bot, chat_id: int, state: FSMContext) -> None:
     data = await state.get_data()
     await checkups.finish(data["checkup_id"])
     summary = await checkups.summary(data["checkup_id"])
+    store_id = data["store_id"]
     await state.clear()
     await bot.send_message(chat_id, summary)
+    await notifier.notify_checkup_summary(bot, store_id, summary, exclude_tg=chat_id)
 
-
-# ---------------------------------------------------------------- обход: кнопки
 
 @router.callback_query(CheckupWalk.walking, F.data.startswith("chk:ans:"))
 async def chk_answer(cb: CallbackQuery, state: FSMContext):
@@ -175,88 +267,43 @@ async def chk_stale(cb: CallbackQuery, state: FSMContext):
     await cb.answer("Обход уже не активен. Начните новый: /menu", show_alert=True)
 
 
-# ---------------------------------------------------------------- жалобы
+# ---------------------------------------------------------------- жалобы: действия
 
-@router.callback_query(F.data == "menu:complaints")
-async def menu_complaints(cb: CallbackQuery, state: FSMContext):
-    user = await _staff_user(cb)
-    if not user:
-        return await cb.answer("Нет доступа. Войдите как сотрудник: /staff", show_alert=True)
-    await state.clear()
-    if user["store_id"]:
-        return await list_complaints(cb, user["store_id"])
-    stores = await db.fetchall("SELECT * FROM stores ORDER BY name")
-    b = InlineKeyboardBuilder()
-    for s in stores:
-        b.button(text=s["name"], callback_data=f"cmp:list:{s['id']}")
-    b.adjust(1)
-    await cb.message.answer("Выберите магазин:", reply_markup=b.as_markup())
-    await cb.answer()
-
-
-@router.callback_query(F.data.startswith("cmp:list:"))
-async def cmp_list(cb: CallbackQuery):
-    user = await _staff_user(cb)
-    if not user:
-        return await cb.answer("Нет доступа", show_alert=True)
-    await list_complaints(cb, int(cb.data.rsplit(":", 1)[1]))
-
-
-async def list_complaints(cb: CallbackQuery, store_id: int) -> None:
-    items = await complaints.open_for_store(store_id)
-    if not items:
-        await cb.message.answer("Открытых жалоб нет 🎉")
-        return
-    await cb.message.answer(f"📥 Открытых жалоб: {len(items)}")
-    for c in items:
-        markup = kb.complaint_actions(c["id"], c["status"])
-        if c["photo_file_id"]:
-            await cb.message.answer_photo(c["photo_file_id"],
-                                          caption=complaints.card(c), reply_markup=markup)
-        else:
-            await cb.message.answer(complaints.card(c), reply_markup=markup)
-
-
-async def refresh_card(cb: CallbackQuery, c: dict) -> None:
-    text = complaints.card(c)
-    markup = kb.complaint_actions(c["id"], c["status"])
-    try:
-        if cb.message.photo:
-            await cb.message.edit_caption(caption=text, reply_markup=markup)
-        else:
-            await cb.message.edit_text(text, reply_markup=markup)
-    except Exception:
-        await cb.message.answer(text, reply_markup=markup)
+def _perm_guard(user: dict | None, c: dict | None, action: str) -> str | None:
+    """Возвращает текст ошибки, если действие недоступно; None — если доступно."""
+    if not c:
+        return "Жалоба не найдена"
+    if not user or not in_roles(user, COMPLAINT_VIEW_ROLES):
+        return "Нет доступа"
+    if action not in complaints.action_perms(user, c):
+        return "Действие недоступно для вашей роли на этой жалобе"
+    return None
 
 
 @router.callback_query(F.data.startswith("cmp:take:"))
 async def cmp_take(cb: CallbackQuery):
-    user = await _staff_user(cb)
-    if not user:
-        return await cb.answer("Нет доступа", show_alert=True)
+    user = await user_or_none(cb)
     c = await complaints.get_with_context(int(cb.data.rsplit(":", 1)[1]))
-    if not c:
-        return await cb.answer("Жалоба не найдена", show_alert=True)
-    if not _can_handle(user, c):
+    if err := _perm_guard(user, c, "take"):
+        return await cb.answer(err, show_alert=True)
+    if not _can_touch_store(user, c):
         return await cb.answer("Это жалоба другого магазина", show_alert=True)
     if c["status"] != "new":
-        return await cb.answer("Уже в работе или решена")
+        return await cb.answer("Уже в работе или закрыта")
     await complaints.take(c["id"], cb.from_user.id)
     c = await complaints.get_with_context(c["id"])
     await notifier.notify_taken(cb.bot, c, c["taken_by_name"])
-    await refresh_card(cb, c)
+    await refresh_card(cb, user, c)
     await cb.answer("Взято в работу ⏳")
 
 
 @router.callback_query(F.data.startswith("cmp:done:"))
 async def cmp_done(cb: CallbackQuery, state: FSMContext):
-    user = await _staff_user(cb)
-    if not user:
-        return await cb.answer("Нет доступа", show_alert=True)
+    user = await user_or_none(cb)
     c = await complaints.get_with_context(int(cb.data.rsplit(":", 1)[1]))
-    if not c:
-        return await cb.answer("Жалоба не найдена", show_alert=True)
-    if not _can_handle(user, c):
+    if err := _perm_guard(user, c, "resolve"):
+        return await cb.answer(err, show_alert=True)
+    if not _can_touch_store(user, c):
         return await cb.answer("Это жалоба другого магазина", show_alert=True)
     if c["status"] == "resolved":
         return await cb.answer("Уже решена")
@@ -285,12 +332,107 @@ async def resolve_note_skip(cb: CallbackQuery, state: FSMContext, bot: Bot):
 async def do_resolve(message: Message, state: FSMContext, bot: Bot, note: str) -> None:
     data = await state.get_data()
     complaint_id = data.get("complaint_id")
+    user = await users.get(message.from_user.id)
     c = await complaints.get_with_context(complaint_id) if complaint_id else None
-    if not c:
+    if not c or not user:
         await state.clear()
         return await message.answer("Жалоба не найдена.")
+    if "resolve" not in complaints.action_perms(user, c):
+        await state.clear()
+        return await message.answer("Действие больше недоступно (статус жалобы изменился).")
     await complaints.resolve(c["id"], message.from_user.id, note)
     c = await complaints.get_with_context(c["id"])
     await notifier.notify_resolved(bot, c, c["resolved_by_name"])
     await state.clear()
-    await message.answer(f"✅ Жалоба №{c['id']} закрыта.")
+    await message.answer(
+        f"✅ Жалоба №{c['id']} закрыта.\n"
+        "💸 Выплата бонусов покупателю — после подтверждения старшим/куратором (раздел «Выплаты»)."
+    )
+
+
+# ---------------------------------------------------------------- отклонение (senior/curator)
+
+@router.callback_query(F.data.startswith("cmp:reject:"))
+async def cmp_reject(cb: CallbackQuery, state: FSMContext):
+    user = await user_or_none(cb)
+    c = await complaints.get_with_context(int(cb.data.rsplit(":", 1)[1]))
+    if err := _perm_guard(user, c, "reject"):
+        return await cb.answer(err, show_alert=True)
+    await state.set_state(RejectNote.note)
+    await state.update_data(complaint_id=c["id"])
+    await cb.message.answer(
+        f"🚫 Отклонить жалобу №{c['id']} как ложную?\n\n"
+        "Укажите причину текстом (например: «тестер на месте, жалобу не удалось подтвердить»)\n\n"
+        "Или нажмите «Без причины».",
+        reply_markup=kb.skip_button("Без причины ➡️", "cmp:reject_skip"),
+    )
+    await cb.answer()
+
+
+@router.message(RejectNote.note, F.text)
+async def reject_note_text(message: Message, state: FSMContext, bot: Bot):
+    await do_reject(message, state, bot, message.text.strip()[:500])
+
+
+@router.callback_query(RejectNote.note, F.data == "cmp:reject_skip")
+async def reject_note_skip(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    await do_reject(cb.message, state, bot, "")
+    await cb.answer()
+
+
+async def do_reject(message: Message, state: FSMContext, bot: Bot, reason: str) -> None:
+    data = await state.get_data()
+    complaint_id = data.get("complaint_id")
+    user = await users.get(message.from_user.id)
+    c = await complaints.get_with_context(complaint_id) if complaint_id else None
+    if not c or not user:
+        await state.clear()
+        return await message.answer("Жалоба не найдена.")
+    if "reject" not in complaints.action_perms(user, c):
+        await state.clear()
+        return await message.answer("Действие больше недоступно (статус жалобы изменился).")
+    await complaints.reject(c["id"], message.from_user.id, reason)
+    c = await complaints.get_with_context(c["id"])
+    await notifier.notify_rejected(bot, c)
+    await state.clear()
+    await message.answer(f"🚫 Жалоба №{c['id']} отклонена. Покупатель уведомлён.")
+
+
+# ---------------------------------------------------------------- выплаты (senior/curator)
+
+@router.callback_query(F.data.startswith("cmp:confirm:"))
+async def cmp_confirm_payout(cb: CallbackQuery):
+    user = await user_or_none(cb)
+    c = await complaints.get_with_context(int(cb.data.rsplit(":", 1)[1]))
+    if err := _perm_guard(user, c, "confirm"):
+        return await cb.answer(err, show_alert=True)
+    await complaints.confirm_payout(c["id"], cb.from_user.id)
+    c = await complaints.get_with_context(c["id"])
+    await notifier.notify_payout_confirmed(cb.bot, c, c["payout_confirmed_by_name"])
+    await refresh_card(cb, user, c)
+    await cb.answer("Выплата подтверждена 💸")
+
+
+@router.callback_query(F.data.startswith("cmp:paid:"))
+async def cmp_mark_paid(cb: CallbackQuery):
+    user = await user_or_none(cb)
+    c = await complaints.get_with_context(int(cb.data.rsplit(":", 1)[1]))
+    if err := _perm_guard(user, c, "paid"):
+        return await cb.answer(err, show_alert=True)
+    await complaints.mark_paid(c["id"], cb.from_user.id)
+    c = await complaints.get_with_context(c["id"])
+    await notifier.notify_paid(cb.bot, c, c["payout_paid_by_name"])
+    await refresh_card(cb, user, c)
+    await cb.answer("Отмечено как выплаченное 💰")
+
+
+async def refresh_card(cb: CallbackQuery, user: dict, c: dict) -> None:
+    text = complaints.card(c)
+    markup = await markup_for(user, c)
+    try:
+        if cb.message.photo:
+            await cb.message.edit_caption(caption=text, reply_markup=markup)
+        else:
+            await cb.message.edit_text(text, reply_markup=markup)
+    except Exception:
+        await cb.message.answer(text, reply_markup=markup)

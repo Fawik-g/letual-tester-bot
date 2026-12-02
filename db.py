@@ -7,18 +7,47 @@ from config import DB_PATH
 
 _SCHEMA = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
 
+# Колонки, добавленные после первого релиза: добавляются к существующим таблицам.
+_ADDED_COLUMNS = {
+    "complaints": [
+        ("rejected_by", "INTEGER REFERENCES users(tg_id)"),
+        ("rejected_at", "TEXT"),
+        ("reject_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("payout_status", "TEXT NOT NULL DEFAULT ''"),
+        ("payout_confirmed_by", "INTEGER REFERENCES users(tg_id)"),
+        ("payout_confirmed_at", "TEXT"),
+        ("payout_paid_by", "INTEGER REFERENCES users(tg_id)"),
+        ("payout_paid_at", "TEXT"),
+    ],
+}
+
 _conn: aiosqlite.Connection | None = None
 
 
 async def init() -> aiosqlite.Connection:
-    """Открыть соединение и создать таблицы, если их ещё нет."""
+    """Открыть соединение, создать таблицы и применить миграции."""
     global _conn
     _conn = await aiosqlite.connect(DB_PATH)
     _conn.row_factory = aiosqlite.Row
     await _conn.execute("PRAGMA foreign_keys = ON")
     await _conn.executescript(_SCHEMA)
+    await _migrate()
     await _conn.commit()
     return _conn
+
+
+async def _migrate() -> None:
+    """Добавить отсутствующие колонки; переименовать роль employee → consultant."""
+    for table, columns in _ADDED_COLUMNS.items():
+        async with _conn.execute(f"PRAGMA table_info({table})") as cur:
+            existing = {row[1] for row in await cur.fetchall()}
+        for name, decl in columns:
+            if name not in existing:
+                await _conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    async with _conn.execute("PRAGMA table_info(users)") as cur:
+        user_cols = {row[1] for row in await cur.fetchall()}
+    if "role" in user_cols:
+        await _conn.execute("UPDATE users SET role = 'consultant' WHERE role = 'employee'")
 
 
 def conn() -> aiosqlite.Connection:

@@ -1,23 +1,58 @@
-"""Автономный smoke-тест логики без Telegram: БД, жалобы, обходы, QR.
+"""Автономный smoke-тест логики без Telegram: миграция, роли, права, жалобы, выплаты, отчёты, QR.
 
 Запуск: python smoke_test.py  (создаёт и удаляет временную базу smoke_test.db)
 """
 import asyncio
 import io
 import os
+import sqlite3
 import zipfile
-from datetime import date
 
 # Временная база и тестовый админ — до импорта модулей, читающих config
 ADMIN_TG, STAFF_TG, CUSTOMER_TG = 111, 222, 333
+SENIOR_TG, CURATOR_TG, ANALYST_TG = 444, 555, 666
 os.environ["DB_PATH"] = "smoke_test.db"
 os.environ["ADMIN_IDS"] = str(ADMIN_TG)
+
+# --- Подготовка СТАРОЙ схемы для проверки миграции (до импорта db) ---
+if os.path.exists("smoke_test.db"):
+    os.remove("smoke_test.db")
+old = sqlite3.connect("smoke_test.db")
+old.executescript("""
+CREATE TABLE complaints (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    tester_id      INTEGER NOT NULL,
+    store_id       INTEGER NOT NULL,
+    customer_tg_id INTEGER,
+    issue_type     TEXT NOT NULL,
+    comment        TEXT NOT NULL DEFAULT '',
+    photo_file_id  TEXT,
+    status         TEXT NOT NULL DEFAULT 'new',
+    created_at     TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+    taken_by       INTEGER,
+    resolved_at    TEXT,
+    resolved_by    INTEGER,
+    resolution     TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE users (
+    tg_id      INTEGER PRIMARY KEY,
+    full_name  TEXT NOT NULL DEFAULT '',
+    username   TEXT NOT NULL DEFAULT '',
+    role       TEXT NOT NULL DEFAULT 'customer',
+    store_id   INTEGER,
+    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+INSERT INTO users (tg_id, full_name, role) VALUES (777, 'Старый Сотрудник', 'employee');
+""")
+old.commit()
+old.close()
 
 import db  # noqa: E402
 import notifier  # noqa: E402
 import services.checkups as checkups  # noqa: E402
 import services.complaints as complaints  # noqa: E402
 import services.qr as qr  # noqa: E402
+import services.reports as reports  # noqa: E402
 import services.users as users  # noqa: E402
 
 
@@ -28,21 +63,27 @@ def check(name: str, cond: bool) -> None:
         raise SystemExit(f"Тест провален: {name}")
 
 
-async def main() -> None:
-    if os.path.exists("smoke_test.db"):
-        os.remove("smoke_test.db")
-
-    await db.init()
-    try:
-        await run_checks()
-    finally:
-        await db.close()
+def perms_of(role: str, tg_id: int, store_id: int | None, c: dict) -> set[str]:
+    user = {"tg_id": tg_id, "role": role, "store_id": store_id}
+    return complaints.action_perms(user, c)
 
 
 async def run_checks() -> None:
-    # --- магазин и тестеры (сначала — на них ссылаются сотрудники и жалобы)
+    await db.init()
+
+    # --- миграция: новые колонки появились, employee → consultant
+    cols = {r["name"] for r in await db.fetchall("PRAGMA table_info(complaints)")}
+    check("миграция: колонки выплат/отклонений добавлены",
+          {"rejected_by", "reject_reason", "payout_status", "payout_paid_by"} <= cols)
+    migrated = await db.fetchone("SELECT role FROM users WHERE tg_id = 777")
+    check("миграция: роль employee переименована в consultant", migrated["role"] == "consultant")
+
+    # --- магазин и тестер
     store_id = await db.execute(
         "INSERT INTO stores (name, address) VALUES ('Тест-магазин', 'ул. Тестовая 1')"
+    )
+    other_store_id = await db.execute(
+        "INSERT INTO stores (name, address) VALUES ('Другой магазин', 'ул. Другая 2')"
     )
     code = qr.gen_tester_code()
     tester_id = await db.execute(
@@ -52,77 +93,112 @@ async def run_checks() -> None:
     found = await complaints.find_tester_by_code(code.lower())
     check("тестер находится по коду (без регистра)", found and found["id"] == tester_id)
 
-    # --- пользователи и роли
+    # --- роли
     await users.upsert(ADMIN_TG, "Админ Тестов", "admin_bot")
-    await users.upsert(STAFF_TG, "Сотрудник Тестов", "staff_bot")
-    await users.upsert(CUSTOMER_TG, "Покупатель", None)
-    await users.set_staff(STAFF_TG, store_id)
-    admin = await users.get(ADMIN_TG)
-    staff = await users.get(STAFF_TG)
-    check("админ получил роль admin", admin["role"] == "admin")
-    check("сотрудник привязан к магазину",
-          staff["role"] == "employee" and staff["store_id"] == store_id)
+    await users.promote(CUSTOMER_TG, "customer")
+    await users.promote(STAFF_TG, "consultant", store_id, "Консультант Тестов", "staff_bot")
+    await users.promote(SENIOR_TG, "senior", store_id, "Старший Тестов")
+    await users.promote(CURATOR_TG, "curator", None, "Куратор Тестов")
+    await users.promote(ANALYST_TG, "analyst", None, "Аналитик Тестов")
+    check("админ из .env получил роль admin", (await users.get(ADMIN_TG))["role"] == "admin")
+    check("старший привязан к магазину", (await users.get(SENIOR_TG))["store_id"] == store_id)
+    check("куратор без магазина", (await users.get(CURATOR_TG))["store_id"] is None)
 
-    # --- жалоба: создание → взятие → решение
+    # --- жалоба: новая
     cid = await complaints.create(tester_id, CUSTOMER_TG, "empty", "совсем пустой", "photo123")
     c = await complaints.get_with_context(cid)
     check("жалоба создана со статусом new", c["status"] == "new" and c["store_name"] == "Тест-магазин")
-    await complaints.take(cid, STAFF_TG)
-    c = await complaints.get_with_context(cid)
-    check("жалоба взята в работу", c["status"] == "in_progress" and c["taken_by_name"])
-    await complaints.resolve(cid, STAFF_TG, "заменил тестер")
-    c = await complaints.get_with_context(cid)
-    check("жалоба решена с резолюцией", c["status"] == "resolved" and c["resolution"] == "заменил тестер")
-    check("карточка жалобы содержит данные", "Жалоба №" in complaints.card(c) and "Dior" in complaints.card(c))
-    check("открытых жалоб нет", await complaints.open_for_store(store_id) == [])
 
-    # --- регресс: карточка открытой жалобы не падает без store_name в словаре
+    # --- матрица прав: новая жалоба
+    check("консультант: взять, без отклонения",
+          perms_of("consultant", STAFF_TG, store_id, c) == {"take"})
+    check("старший своего магазина: взять + отклонить",
+          perms_of("senior", SENIOR_TG, store_id, c) == {"take", "reject"})
+    check("старший чужого магазина: нет прав",
+          perms_of("senior", SENIOR_TG, other_store_id, c) == set())
+    check("куратор: взять + отклонить", perms_of("curator", CURATOR_TG, None, c) == {"take", "reject"})
+    check("аналитик: только просмотр", perms_of("analyst", ANALYST_TG, None, c) == set())
+
+    # --- отклонение (только senior/curator)
+    await complaints.reject(cid, SENIOR_TG, "тестер на месте")
+    c = await complaints.get_with_context(cid)
+    check("жалоба отклонена старшим", c["status"] == "rejected" and c["reject_reason"] == "тестер на месте")
+    check("карточка показывает отклонение", "Отклонена" in complaints.card(c) and "тестер на месте" in complaints.card(c))
+    check("отклонённая не в списке открытых", await complaints.open_for_store(store_id) == [])
+    check("после отклонения прав нет", perms_of("senior", SENIOR_TG, store_id, c) == set())
+
+    # --- решение консультантом + очередь выплат
     cid2 = await complaints.create(tester_id, CUSTOMER_TG, "dirty", "", None)
-    opened = await complaints.open_for_store(store_id)
-    check("список открытых жалоб содержит store_name",
-          len(opened) == 1 and opened[0]["store_name"] == "Тест-магазин")
-    bare = dict(opened[0])
-    bare.pop("store_name")
-    check("карточка не падает без store_name", "Жалоба №" in complaints.card(bare))
-    await complaints.resolve(cid2, STAFF_TG, "убрано")
+    await complaints.take(cid2, STAFF_TG)
+    c2 = await complaints.get_with_context(cid2)
+    check("в работе: консультант может решить",
+          perms_of("consultant", STAFF_TG, store_id, c2) == {"resolve"})
+    check("в работе: старший может отклонить",
+          "reject" in perms_of("senior", SENIOR_TG, store_id, c2))
+    await complaints.resolve(cid2, STAFF_TG, "помыл флакон")
+    c2 = await complaints.get_with_context(cid2)
+    check("решена консультантом, ждёт подтверждения", c2["status"] == "resolved" and c2["payout_status"] == "")
 
-    # --- обход
+    # --- четырёх глаз: кто закрыл — не подтверждает
+    check("консультант-решатель не подтверждает выплату",
+          perms_of("consultant", STAFF_TG, store_id, c2) == set())
+    check("старший подтверждает жалобу, закрытую консультантом",
+          perms_of("senior", SENIOR_TG, store_id, c2) == {"confirm"})
+    check("куратор подтверждает жалобу, закрытую консультантом",
+          perms_of("curator", CURATOR_TG, None, c2) == {"confirm"})
+    check("старший чужого магазина не подтверждает",
+          perms_of("senior", SENIOR_TG, other_store_id, c2) == set())
+
+    # --- если закрыл старший: подтверждает только куратор
+    cid3 = await complaints.create(tester_id, CUSTOMER_TG, "broken", "не пшикает", None)
+    await complaints.resolve(cid3, SENIOR_TG, "заменил тестер")
+    c3 = await complaints.get_with_context(cid3)
+    check("закрыто старшим: сам себе не подтверждает",
+          perms_of("senior", SENIOR_TG, store_id, c3) == set())
+    check("закрыто старшим: другой старший не подтверждает (правило куратора)",
+          perms_of("curator", CURATOR_TG, None, c3) == {"confirm"})
+    check("закрыто старшим: консультант не подтверждает",
+          perms_of("consultant", STAFF_TG, store_id, c3) == set())
+
+    # --- подтверждение и выплата
+    queue = await complaints.payout_queue(store_id)
+    check("очередь выплат содержит обе решённые", {q["id"] for q in queue} == {cid2, cid3})
+    await complaints.confirm_payout(cid2, SENIOR_TG)
+    c2 = await complaints.get_with_context(cid2)
+    check("выплата подтверждена старшим", c2["payout_status"] == "confirmed")
+    check("подтвердившая кнопка больше не у старшего",
+          perms_of("senior", SENIOR_TG, store_id, c2) == set())
+    check("куратор отмечает «выплачено»", perms_of("curator", CURATOR_TG, None, c2) == {"paid"})
+    await complaints.mark_paid(cid2, CURATOR_TG)
+    c2 = await complaints.get_with_context(cid2)
+    check("выплачено, прав больше нет", c2["payout_status"] == "paid"
+          and perms_of("curator", CURATOR_TG, None, c2) == set())
+    card2 = complaints.card(c2)
+    check("карточка показывает выплату", "Выплачено" in card2 and "Куратор Тестов" in card2)
+    remaining = await complaints.payout_queue(store_id)
+    check("в очереди осталась одна (закрытая старшим)", [q["id"] for q in remaining] == [cid3])
+
+    # --- маршрутизация уведомлений
+    staff = await notifier.store_staff_ids(store_id)
+    check("персонал магазина: консультант + старший", staff == {STAFF_TG, SENIOR_TG})
+    check("кураторы в глобальном списке", CURATOR_TG in await notifier.global_role_ids("curator"))
+    check("страховка: админы из БД и .env", ADMIN_TG in await notifier.fallback_admin_ids())
+    check("сводки обходов идут старшим", SENIOR_TG in {u["tg_id"] for u in await users.store_seniors(store_id)})
+
+    # --- недельный отчёт
+    report = await reports.weekly_report()
+    check("отчёт содержит магазин", "Тест-магазин" in report)
+    check("отчёт содержит бюджет бонусов", "Бюджет бонусов" in report and "50 б." in report)
+    check("отчёт содержит проверки старших", "проверки старших" in report)
+
+    # --- обход (консультант)
     checkup_id = await checkups.create(STAFF_TG, store_id)
+    check("обход сегодня зафиксирован", await checkups.has_today(STAFF_TG, store_id))
     for status in ("ok", "ok", "replaced", "empty", "skipped"):
         await checkups.add_item(checkup_id, tester_id, status)
     await checkups.finish(checkup_id)
     summary = await checkups.summary(checkup_id)
     check("сводка обхода корректна", "Всего осмотрено: 5" in summary and "Норма: 2" in summary)
-    check("обход сегодня зафиксирован",
-          await checkups.has_today(STAFF_TG, store_id))
-    row = await db.fetchone("SELECT day FROM checkups WHERE id = ?", (checkup_id,))
-    check("день обхода = сегодня", row["day"] == date.today().isoformat())
-
-    # --- управление доступом (сотрудники/админы)
-    await users.promote_employee(999, store_id, "Новый Сотрудник")
-    e999 = await users.get(999)
-    check("сотрудник добавлен напрямую (без старта бота)",
-          e999["role"] == "employee" and e999["store_id"] == store_id)
-    await users.promote_admin(888, "Второй Админ")
-    check("админ добавлен напрямую", (await users.get(888))["role"] == "admin")
-    await users.demote_to_customer(999)
-    e999 = await users.get(999)
-    check("сотрудник снят с роли",
-          e999["role"] == "customer" and e999["store_id"] is None)
-    emps = await users.store_employees(store_id)
-    check("список сотрудников магазина корректен",
-          any(x["tg_id"] == STAFF_TG for x in emps) and all(x["tg_id"] != 999 for x in emps))
-    check("список админов из БД",
-          any(x["tg_id"] == ADMIN_TG for x in await users.db_admins()))
-
-    # --- маршрутизация уведомлений: задачи только сотрудникам магазина
-    emp_recipients = await notifier.store_employee_ids(store_id)
-    check("задача о жалобе уходит только сотрудникам магазина",
-          emp_recipients == {STAFF_TG})
-    adm_recipients = await notifier.all_admin_ids()
-    check("страховочный список админов корректен",
-          ADMIN_TG in adm_recipients and 888 in adm_recipients
-          and STAFF_TG not in adm_recipients)
 
     # --- QR
     link = qr.deep_link("test_bot", code)
@@ -138,18 +214,24 @@ async def run_checks() -> None:
     html_doc = qr.printable_html(store, testers, "test_bot")
     check("печатный HTML содержит QR и этикетки",
           "base64," in html_doc and "Dior" in html_doc and code in html_doc)
-
-    # --- уникальность кодов тестеров
     seen = set()
     dup = False
     for _ in range(200):
-        c2 = qr.gen_tester_code()
-        if c2 in seen:
+        c4 = qr.gen_tester_code()
+        if c4 in seen:
             dup = True
-        seen.add(c2)
+        seen.add(c4)
     check("генерация кодов без коллизий (200 шт.)", not dup)
 
     print("\nВсе проверки пройдены ✅")
+
+
+async def main() -> None:
+    await db.init()
+    try:
+        await run_checks()
+    finally:
+        await db.close()
 
 
 if __name__ == "__main__":

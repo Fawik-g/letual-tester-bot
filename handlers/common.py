@@ -1,16 +1,18 @@
-"""Общие обработчики: /start, меню ролей, жалоба покупателя, вход сотрудника."""
-from aiogram import Bot, F, Router
-from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
-
+"""Общие обработчики: /start, меню ролей, жалоба покупателя, вход консультанта."""
 import db
 import keyboards as kb
 import notifier
 import services.complaints as complaints
 import services.users as users
 from constants import ISSUE_LABELS
+from services.users import (ROLE_ADMIN, ROLE_ANALYST, ROLE_CONSULTANT,
+                            ROLE_CURATOR, ROLE_CUSTOMER, ROLE_SENIOR)
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, Message
 
 router = Router()
 
@@ -37,23 +39,39 @@ async def send_welcome(message: Message, state: FSMContext | None = None) -> Non
     if state:
         await state.clear()
     user = await users.get(message.from_user.id)
-    if users.is_admin(user, message.from_user.id):
+    role = users.role(user)
+
+    if role == ROLE_ADMIN:
         text = (f"Здравствуйте, {user['full_name']}! Вы вошли как администратор.\n\n"
-                "🛠 Управление — в админ-панели.")
+                "🛠 QR-коды, персонал, инвайт-коды, настройки — в админ-панели.")
         await message.answer(text, reply_markup=kb.admin_menu())
-    elif users.is_staff(user):
-        store = user["store_id"]
-        text = (f"Вы сотрудник. Доступные действия:\n\n"
+    elif role == ROLE_CURATOR:
+        text = (f"Здравствуйте, {user['full_name']}! Вы куратор сети магазинов.\n\n"
+                "📊 Недельный отчёт — статистика и бюджет бонусов.\n"
+                "💸 Выплаты — подтверждение бонусов покупателям.\n"
+                "📥 Жалобы — все жалобы по сети.")
+        await message.answer(text, reply_markup=kb.curator_menu())
+    elif role == ROLE_SENIOR:
+        text = (f"Здравствуйте, {user['full_name']}! Вы старший по магазину.\n\n"
+                "🚶 Проверка тестеров — личные проверки (норма: 2 тестера в неделю).\n"
+                "📥 Жалобы — все жалобы магазина, отклонение ложных.\n"
+                "💸 Выплаты — подтверждение бонусов покупателям.")
+        await message.answer(text, reply_markup=kb.senior_menu())
+    elif role == ROLE_CONSULTANT:
+        text = (f"Вы консультант. Доступные действия:\n\n"
                 "🚶 Обход — пройдите по тестерам магазина и отметьте их состояние.\n"
-                "📥 Жалобы — жалобы покупателей вашего магазина.")
-        await message.answer(text, reply_markup=kb.staff_menu())
+                "📥 Жалобы — задачи по жалобам покупателей вашего магазина.")
+        await message.answer(text, reply_markup=kb.consultant_menu())
+    elif role == ROLE_ANALYST:
+        text = ("📈 Режим аналитика: просмотр статистики и жалоб без изменений.")
+        await message.answer(text, reply_markup=kb.analyst_menu())
     else:
         await message.answer(
             "👋 Привет! Это бот контроля качества тестеров.\n\n"
             "Заметили пустой, грязный или неработающий тестер?\n"
             "Наведите камеру телефона на QR-код рядом с тестером — "
             "и сотрудники магазина сразу узнают о проблеме.\n\n"
-            "Если вы сотрудник магазина — отправьте команду /staff."
+            "Если вы консультант магазина — отправьте команду /staff."
         )
 
 
@@ -92,13 +110,13 @@ async def cmd_menu(message: Message, state: FSMContext):
     await send_welcome(message, state)
 
 
-# ---------------------------------------------------------------- сотрудник
+# ---------------------------------------------------------------- вход консультанта
 
 @router.message(Command("staff"))
 async def cmd_staff(message: Message, state: FSMContext):
     await _upsert_from(message)
     user = await users.get(message.from_user.id)
-    if users.is_staff(user):
+    if users.role(user) != ROLE_CUSTOMER:
         return await send_welcome(message, state)
     await ask_invite(message, state)
 
@@ -106,7 +124,7 @@ async def cmd_staff(message: Message, state: FSMContext):
 async def ask_invite(message: Message, state: FSMContext) -> None:
     await state.set_state(StaffInvite.code)
     await message.answer(
-        "🔑 Вход для сотрудников.\n\n"
+        "🔑 Вход для консультантов.\n\n"
         "Введите код приглашения магазина (его выдаёт администратор)."
     )
 
@@ -117,9 +135,9 @@ async def staff_enter_code(message: Message, state: FSMContext):
     if not invite:
         await message.answer("Код не найден или отключён. Попробуйте ещё раз или обратитесь к администратору.")
         return
-    await users.set_staff(message.from_user.id, invite["store_id"])
+    await users.set_consultant(message.from_user.id, invite["store_id"])
     await state.clear()
-    await message.answer(f"✅ Готово! Вы закреплены за магазином «{invite['store_name']}».")
+    await message.answer(f"✅ Готово! Вы закреплены за магазином «{invite['store_name']}» как консультант.")
     await send_welcome(message)
 
 
