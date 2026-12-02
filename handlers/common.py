@@ -71,7 +71,9 @@ async def send_welcome(message: Message, state: FSMContext | None = None) -> Non
             "Заметили пустой, грязный или неработающий тестер?\n"
             "Наведите камеру телефона на QR-код рядом с тестером — "
             "и сотрудники магазина сразу узнают о проблеме.\n\n"
-            "Если вы консультант магазина — отправьте команду /staff."
+            "За подтверждённую жалобу начисляем бонусы — смотрите «🎁 Мои бонусы».\n"
+            "Если вы консультант магазина — отправьте команду /staff.",
+            reply_markup=kb.customer_menu(),
         )
 
 
@@ -108,6 +110,22 @@ async def cmd_start(message: Message, state: FSMContext):
 async def cmd_menu(message: Message, state: FSMContext):
     await _upsert_from(message)
     await send_welcome(message, state)
+
+
+# ---------------------------------------------------------------- бонусы покупателя
+
+@router.message(Command("points"))
+async def cmd_points(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(await complaints.customer_stats(message.from_user.id),
+                         reply_markup=kb.customer_menu())
+
+
+@router.callback_query(F.data == "cust:points")
+async def cust_points(cb: CallbackQuery):
+    await cb.message.answer(await complaints.customer_stats(cb.from_user.id),
+                            reply_markup=kb.customer_menu())
+    await cb.answer()
 
 
 # ---------------------------------------------------------------- вход консультанта

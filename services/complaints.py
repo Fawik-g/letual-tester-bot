@@ -198,6 +198,61 @@ def action_perms(user: dict, c: dict) -> set[str]:
     return perms
 
 
+async def customer_stats(tg_id: int) -> str:
+    """Сводка бонусов покупателя + последние жалобы."""
+    s = await db.fetchone(
+        """SELECT SUM(payout_status = 'paid') AS paid_cnt,
+                  SUM(payout_status = 'confirmed') AS confirmed_cnt,
+                  SUM(status = 'resolved' AND payout_status = '') AS pending_cnt,
+                  SUM(payout_status IN ('paid', 'confirmed')
+                      AND date(payout_confirmed_at) = date('now', 'localtime')) AS today_cnt
+           FROM complaints WHERE customer_tg_id = ?""",
+        (tg_id,),
+    )
+    paid = (s["paid_cnt"] or 0) * BONUS_AMOUNT
+    confirmed = (s["confirmed_cnt"] or 0) * BONUS_AMOUNT
+    pending = s["pending_cnt"] or 0
+    today = (s["today_cnt"] or 0) * BONUS_AMOUNT
+
+    lines = [
+        "🎁 Ваши бонусы за жалобы",
+        "",
+        f"💰 Выплачено всего: {paid} б.",
+        f"💵 Подтверждено к выплате: {confirmed} б.",
+        f"⏳ Ожидают подтверждения: {pending}",
+        f"📅 Заработано сегодня: {today} б.",
+        "",
+        f"Лимит: {BONUS_AMOUNT} б. в день (за одну подтверждённую жалобу).",
+    ]
+
+    history = await db.fetchall(
+        """SELECT c.id, c.status, c.payout_status, c.created_at, t.brand
+           FROM complaints c
+           JOIN testers t ON t.id = c.tester_id
+           WHERE c.customer_tg_id = ?
+           ORDER BY c.id DESC LIMIT 5""",
+        (tg_id,),
+    )
+    if history:
+        lines += ["", "📋 Последние жалобы:"]
+        for h in history:
+            when = (h["created_at"] or "")[5:10]  # MM-DD -> дд.мм
+            if when:
+                dd, mm = when.split("-")
+                when = f"{dd}.{mm}"
+            status = COMPLAINT_STATUS.get(h["status"], h["status"])
+            if h["status"] == "resolved" and h["payout_status"] == "paid":
+                status = f"💰 Выплачено {BONUS_AMOUNT} б."
+            elif h["status"] == "resolved" and h["payout_status"] == "confirmed":
+                status = f"💵 К выплате {BONUS_AMOUNT} б."
+            elif h["status"] == "resolved":
+                status = "⏳ Ожидает подтверждения"
+            lines.append(f"• №{h['id']} · {h['brand']} · {status} · {when}")
+    else:
+        lines += ["", "Жалоб пока нет: отсканируйте QR у тестера, если заметите проблему."]
+    return "\n".join(lines)
+
+
 def card(c: dict, with_store: bool = True) -> str:
     """Текстовая карточка жалобы."""
     parts = [f"🔴 Жалоба №{c['id']} — {COMPLAINT_STATUS.get(c['status'], c['status'])}"]

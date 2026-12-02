@@ -17,6 +17,15 @@ def _b() -> InlineKeyboardBuilder:
     return InlineKeyboardBuilder()
 
 
+# ---------------------------------------------------------------- покупатель
+
+def customer_menu() -> InlineKeyboardMarkup:
+    b = _b()
+    b.button(text="🎁 Мои бонусы", callback_data="cust:points")
+    b.adjust(1)
+    return b.as_markup()
+
+
 # ---------------------------------------------------------------- меню ролей
 
 def consultant_menu() -> InlineKeyboardMarkup:

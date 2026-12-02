@@ -203,6 +203,17 @@ async def run_checks() -> None:
     check("другому покупателю подтверждение доступно",
           "confirm" in perms_of("curator", CURATOR_TG, None, c6))
 
+    # --- бонусы покупателя (личный кабинет)
+    stats = await complaints.customer_stats(CUSTOMER_TG)
+    check("покупатель видит выплаченные 50 б.", "Выплачено всего: 50 б." in stats)
+    check("есть жалоба в ожидании подтверждения", "Ожидают подтверждения: 1" in stats)
+    check("заработок за сегодня учтён", "Заработано сегодня: 50 б." in stats)
+    check("история жалоб показана", "Последние жалобы" in stats and "Dior" in stats)
+    check("лимит описан", "Лимит: 50 б. в день" in stats)
+    empty_stats = await complaints.customer_stats(123456)
+    check("покупатель без жалоб видит нули",
+          "Выплачено всего: 0 б." in empty_stats and "Жалоб пока нет" in empty_stats)
+
     # --- маршрутизация уведомлений
     staff = await notifier.store_staff_ids(store_id)
     check("персонал магазина: консультант + старший", staff == {STAFF_TG, SENIOR_TG})
