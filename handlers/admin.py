@@ -110,7 +110,7 @@ async def render_stores(message) -> None:
     for s in stores:
         b.button(text=f"🏬 {s['name']} ({s['testers']} тестеров)", callback_data=f"stv:{s['id']}")
     b.button(text="➕ Добавить магазин", callback_data="adm:store_add")
-    b.button(text="⬅️ В меню", callback_data="menu:home")
+    b.button(text="⬅️ К панели", callback_data="menu:admin")
     b.adjust(1)
     await smart_edit(message, "🏬 Магазины:" if stores else "Магазинов пока нет.",
                      b.as_markup())
@@ -565,6 +565,7 @@ async def render_admins(message: Message) -> None:
         lines.append(f"• ID {tg_id} — 🔒 из .env (ещё не открывал бота)")
 
     b.button(text="➕ Добавить админа", callback_data="adm:addadmin")
+    b.button(text="⬅️ К панели", callback_data="menu:admin")
     b.adjust(1)
     await smart_edit(message, "\n".join(lines), b.as_markup())
 

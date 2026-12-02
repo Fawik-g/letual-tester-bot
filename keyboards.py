@@ -141,8 +141,9 @@ def complaint_actions(complaint_id: int, perms: set[str]) -> InlineKeyboardMarku
 
 
 def complaint_list_buttons(items: list[dict], with_store: bool = False,
-                           home: bool = True) -> InlineKeyboardMarkup | None:
-    """Кнопки-строки списка: тап открывает полную карточку жалобы."""
+                           home: bool = True, src: str = "c") -> InlineKeyboardMarkup | None:
+    """Кнопки-строки списка: тап открывает полную карточку жалобы.
+    src — откуда открыт список (c=жалобы, p=выплаты), для кнопки «Назад» в карточке."""
     b = _b()
     for c in items:
         label = f"№{c['id']} · {c['brand']}"
@@ -150,7 +151,7 @@ def complaint_list_buttons(items: list[dict], with_store: bool = False,
             label += f" {c['product']}"
         if with_store and c.get("store_name"):
             label += f" · {c['store_name']}"
-        b.button(text=label[:60], callback_data=f"cmp:view:{c['id']}")
+        b.button(text=label[:60], callback_data=f"cmp:view:{c['id']}:{src}")
     if b.buttons and home:
         b.button(text="⬅️ В меню", callback_data="menu:home")
     b.adjust(1)

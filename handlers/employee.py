@@ -219,7 +219,7 @@ async def render_payouts(message, user: dict) -> None:
         lines += [f"{i}. {_short_line(c, with_store)}" for i, c in enumerate(confirmed, 1)]
         all_items += confirmed
     lines += ["", "Нажмите на жалобу ниже, чтобы открыть карточку и подтвердить выплату."]
-    markup = kb.complaint_list_buttons(all_items, with_store)
+    markup = kb.complaint_list_buttons(all_items, with_store, src="p")
     await smart_edit(message, "\n".join(lines), kb.add_back(markup, "menu:home"))
 
 
